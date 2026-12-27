@@ -1,26 +1,47 @@
 import copy
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
 import pytest
-from ml_quest import answer, new_problem, save_problem
+from ml_quest import (
+    EXAMPLES, add_part, answer, example_problem, form_support, new_problem,
+    questions, save_problem
+)
 
 from ml_advisor import LlmMissingError, advise
-from ml_advisor.advise import MESSAGE
+from ml_advisor.advise import KINDS
 from ml_advisor.cli import main
+from ml_advisor.fixed import VERDICT_HEAD
+
+PART = "ml.parts.0"
+
+# 写真から傷の種類を出す課題 (学習のコードを作れる)
+DEFECT = {
+    "keeps": ["answers"], "materials": ["image"], "shapes": ["class"],
+    "clues": ["labels"]
+}
+
+# 人の実演から動作を学ぶ課題 (合う雛形が無い)
+ARM = {
+    "keeps": ["behavior"], "materials": ["image", "text"],
+    "shapes": ["motion"], "clues": ["human"]
+}
 
 
-# 渡された文を覚え, 決まった返事をする LLM の代わり
+# 決めておいた順に, 種類, 文, 選択肢を返す LLM の代わり
 class FakeLlm:
-    def __init__(self, text: str):
-        # 返事を保存
-        self.text = text
+    def __init__(self, *replies: Any):
+        # 返すものの並びを保存
+        self.replies = list(replies)
 
-        # 渡された文の記録
+        # 渡された文と, 選ばせた候補の記録
         self.asked: list[tuple[str, str]] = []
+        self.offered: list[list[str]] = []
 
-    def __call__(self, system: str, user: str) -> str:
+    def __call__(self, system: str, user: str) -> nullcontext:
         """
-        返事をする関数
+        返事を書き始める関数
 
         Parameters
         ----------
@@ -31,37 +52,144 @@ class FakeLlm:
 
         Returns
         ----------
-        text: str
-            返事
+        writer: nullcontext
+            返事の書き手 (この代わり自身)
         """
         self.asked.append((system, user))
 
-        return self.text
+        return nullcontext(self)
+
+    def say(self, text: str) -> None:
+        """
+        決まった文を書く関数 (何もしない)
+
+        Parameters
+        ----------
+        text: str
+            文
+
+        Returns
+        ----------
+        None
+        """
+
+    def write(self, stops: list[str]) -> tuple[str, str]:
+        """
+        決めておいた文を返す関数
+
+        Parameters
+        ----------
+        stops: list[str]
+            止める語の並び
+
+        Returns
+        ----------
+        written: tuple[str, str]
+            文と, 止めた語
+        """
+        return self.replies.pop(0)
+
+    def pick(self, options: list[str]) -> str:
+        """
+        決めておいた候補を選ぶ関数
+
+        Parameters
+        ----------
+        options: list[str]
+            候補
+
+        Returns
+        ----------
+        option: str
+            選んだ候補
+        """
+        self.offered.append(options)
+        option = self.replies.pop(0)
+        assert option in options
+
+        return option
 
 
-def churn_problem() -> dict:
+# いつも最初の候補を選び, 同じ文を書く LLM の代わり
+class FirstLlm(FakeLlm):
+    def write(self, stops: list[str]) -> tuple[str, str]:
+        """
+        同じ文を返す関数
+
+        Parameters
+        ----------
+        stops: list[str]
+            止める語の並び
+
+        Returns
+        ----------
+        written: tuple[str, str]
+            文と, 最初の止める語
+        """
+        return "人が目で見ている", stops[0]
+
+    def pick(self, options: list[str]) -> str:
+        """
+        最初の候補を選ぶ関数
+
+        Parameters
+        ----------
+        options: list[str]
+            候補
+
+        Returns
+        ----------
+        option: str
+            最初の候補
+        """
+        return options[0]
+
+
+def kind_name(kind: str) -> str:
     """
-    困りごとまで答えた問題を作る関数
+    質問の種類の, LLM に選ばせる名前を返す関数
 
     Parameters
     ----------
-    None
+    kind: str
+        質問の種類
+
+    Returns
+    ----------
+    name: str
+        名前
+    """
+    return KINDS[kind][0]
+
+
+def problem_of(form: dict) -> dict:
+    """
+    課題の形まで答えた問題を作る関数
+
+    Parameters
+    ----------
+    form: dict
+        残したいもの, 材料, 形, 手がかりの答え
 
     Returns
     ----------
     problem: dict
         問題の設定
     """
-    problem = answer(new_problem("解約"), "issue.kind", "decide")
-    problem = answer(problem, "issue.pain", "会員の解約が多い")
+    problem = new_problem("製品の傷")
+    for key, value in [
+        ("issue.kind", "build"), ("issue.pain", "傷の写真は 600 枚だけ"),
+        ("ml.use", True), *((f"{PART}.{k}", v) for k, v in form.items())
+    ]:
+        problem = answer(problem, key, value)
 
     return problem
 
 
-def test_question_and_problem_reach_the_llm() -> None:
+def test_choice_comes_from_quest() -> None:
     """
-    問題の設定, 迷っている問い, 質問が LLM に渡り, 返事がどの問いのものか
-    分かることを確かめる関数
+    選択肢のある問いでは, ML-Quest の選択肢だけを LLM に選ばせ, 理由を付けて
+    勧めることを確かめる関数
 
     Parameters
     ----------
@@ -71,19 +199,415 @@ def test_question_and_problem_reach_the_llm() -> None:
     ----------
     None
     """
-    llm = FakeLlm("今の問題は…なので、「はい」を選びましょう。")
-    advice = advise(churn_problem(), "使うべき？", "ml.use", llm)
-    [(_, user)] = llm.asked
+    name = "既製の特徴の上に頭だけ学習"
+    llm = FakeLlm(("写真が 600 枚と少ない", "ので、"), f"{name}」")
+    advice = advise(
+        problem_of(DEFECT), question_id=f"{PART}.method", open_writer=llm
+    )
 
-    assert advice == {"text": llm.text, "question_id": "ml.use"}
-    assert "会員の解約が多い" in user
-    assert "機械学習を使いますか" in user
-    assert user.endswith("# 使う人の質問\n使うべき？")
+    assert advice == {
+        "text": f"今の問題は写真が 600 枚と少ないので、「{name}」を選びましょ"
+                "う。",
+        "kind": "recommend", "values": ["head"],
+        "question_id": f"{PART}.method"
+    }
+    assert llm.offered == [[
+        f"{name}」", "一部を微調整」", "全体を微調整」", "一から学習」"
+    ]]
+    assert "傷の写真は 600 枚だけ" in llm.asked[0][1]
 
 
-def test_next_question_is_used_when_not_given() -> None:
+@pytest.mark.parametrize("words, stop", [
+    # 勧めなかった選択肢に触れる理由
+    ("「一から学習」が合う", "ので、"),
+    # 作れるかどうかを LLM が言う理由
+    ("学習のコードを書き出せる", "ので、"),
+    ("このアプリでそのまま学習できる", "ので、"),
+    # 書き終えなかった理由と, 長すぎる理由
+    ("写真が少ない", ""),
+    ("写真が少なく" * 20, "ので、")
+])
+def test_doubtful_reason_is_dropped(words: str, stop: str) -> None:
     """
-    問いと質問を書かなければ, 次に答える問いに何を入れるかを聞くことを確か
+    確かめられない理由を付けず, 勧めるものだけを返すことを確かめる関数
+
+    Parameters
+    ----------
+    words: str
+        LLM が書いた理由
+    stop: str
+        理由の終わりの語
+
+    Returns
+    ----------
+    None
+    """
+    advice = advise(
+        problem_of(DEFECT), question_id=f"{PART}.method",
+        open_writer=FakeLlm((words, stop), "全体を微調整」")
+    )
+
+    assert advice["text"] == "「全体を微調整」を選びましょう。"
+
+
+def test_many_choices_can_be_picked() -> None:
+    """
+    当てはまるものを全て選ぶ問いで, 2 つ以上を勧められることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of({"keeps": ["answers"]})
+    llm = FakeLlm(
+        ("写真と文を受け取る", "ので、"), "画像」", "と「", "テキスト」",
+        "を選びましょう。"
+    )
+    advice = advise(
+        problem, question_id=f"{PART}.materials", open_writer=llm
+    )
+
+    assert advice["values"] == ["image", "text"]
+    assert "「画像」と「テキスト」を選びましょう。" in advice["text"]
+    assert "画像」" not in llm.offered[2]
+
+
+def test_advice_without_a_template_says_so() -> None:
+    """
+    勧める答えを入れると学習のコードを作れなくなるとき, ML-Quest の判定を付
+    けることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    form = {**ARM, "clues": []}
+    problem = problem_of(form)
+    llm = FakeLlm(("人が操作した記録がある", "ので、"), "人の実演や好み」",
+                  "を選びましょう。")
+    advice = advise(problem, question_id=f"{PART}.clues", open_writer=llm)
+    support = form_support(problem_of(ARM))
+
+    assert support["status"] == "missing"
+    assert advice["text"].endswith(
+        f"を選びましょう。{VERDICT_HEAD}{support['text']}"
+    )
+
+
+def test_part_of_the_verdict_is_not_left_out() -> None:
+    """
+    段に分ければ一部だけ学習できる答えを勧めるとき, 学習できない段があること
+    も伝えることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of({**DEFECT, "shapes": []})
+    advice = advise(problem, question_id=f"{PART}.shapes", open_writer=FakeLlm(
+        ("傷の図面も要る", "ので、"), "クラス」", "と「",
+        "図面や CAD の操作列」", "を選びましょう。"
+    ))
+    support = form_support(
+        problem_of({**DEFECT, "shapes": ["class", "drawing"]})
+    )
+
+    assert support["status"] == "some_stages"
+    assert "「図面や CAD の操作列」に対応する雛形は、まだ" in advice["text"]
+    assert advice["text"].endswith(VERDICT_HEAD + support["text"])
+    assert "ただし、課題を" not in advice["text"]
+
+
+def test_only_choice_needs_no_llm() -> None:
+    """
+    選べるものが 1 つなら, LLM に聞かずに, 作れない理由と一緒に伝えることを
+    確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    llm = FakeLlm()
+    advice = advise(
+        problem_of(ARM), question_id=f"{PART}.role", open_writer=llm
+    )
+
+    assert advice["text"].startswith("選べるのは「合う雛形は無い」だけです。")
+    assert "まだありません" in advice["text"]
+    assert llm.asked == []
+
+
+@pytest.mark.parametrize("form", [DEFECT, ARM])
+def test_support_is_the_verdict(form: dict) -> None:
+    """
+    学習のコードを作れるかの質問には, LLM の文でなく ML-Quest の判定で答える
+    ことを確かめる関数
+
+    Parameters
+    ----------
+    form: dict
+        課題の形
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of(form)
+    llm = FakeLlm(kind_name("support"))
+    advice = advise(problem, "コードまで作れる？", open_writer=llm)
+    support = form_support(problem)
+
+    assert advice["text"] == support["text"] + "".join(support["next"])
+    assert len(llm.asked) == 1
+
+
+def test_support_needs_the_form() -> None:
+    """
+    判定に要る問いに答えていないときと, 機械学習を使わないときに, 作れると言
+    わないことを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    texts = [
+        advise(problem, "作れる？", open_writer=FakeLlm(
+            kind_name("support")
+        ))["text"] for problem in (
+            new_problem("x"), problem_of({"keeps": ["answers"]}),
+            answer(new_problem("x"), "ml.use", False),
+            answer(new_problem("x"), "ml.use", True)
+        )
+    ]
+
+    assert texts[0].startswith("「機械学習を使いますか」に答えると")
+    assert "「どんな形で出しますか」" in texts[1]
+    assert "「何が手元に残れば" not in texts[1]
+    assert texts[2].startswith("機械学習を使わない問題")
+    assert texts[3].count("「") == 3
+
+
+@pytest.mark.parametrize("kind, question_id, said", [
+    ("empty", f"{PART}.arrival", "任意なので、空のままで構いません。"),
+    ("empty", f"{PART}.clues", "作れるかの判定には、この答えも使います"),
+    ("empty", "ml.use", "必須なので、答えが要ります"),
+    ("other", "ml.use", "問題の設定に何を入れるかだけです"),
+    ("review", f"{PART}.shapes", "直す点は見つかっていません")
+])
+def test_facts_are_not_left_to_the_llm(
+    kind: str, question_id: str, said: str
+) -> None:
+    """
+    アプリが答えを持つ質問に, LLM の文を使わないことを確かめる関数
+
+    Parameters
+    ----------
+    kind: str
+        質問の種類
+    question_id: str
+        迷っている問い
+    said: str
+        返事に含まれる文
+
+    Returns
+    ----------
+    None
+    """
+    llm = FakeLlm(kind_name(kind))
+    advice = advise(problem_of(DEFECT), "質問", question_id, llm)
+
+    assert said in advice["text"]
+    assert advice["kind"] == kind
+    assert len(llm.asked) == 1
+
+
+def test_review_shows_the_finding() -> None:
+    """
+    今の答えに ML-Quest の確認があるとき, その文を伝えることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    problem = answer(new_problem("総菜"), "issue.pain", "廃棄が多い")
+    for key, value in [
+        ("ml.use", True), (f"{PART}.role", "predict"),
+        (f"{PART}.output", "value"), (f"{PART}.task", "forecasting"),
+        (f"{PART}.evaluation.metric", "accuracy")
+    ]:
+        problem = answer(problem, key, value)
+    advice = advise(
+        problem, "これで合ってる？", f"{PART}.evaluation.metric",
+        FakeLlm(kind_name("review"))
+    )
+
+    assert advice["text"].startswith("見直したほうがよい点があります。")
+
+
+def test_unknown_facts_are_not_made_up() -> None:
+    """
+    使う人にしか分からない問いと, 課題が書かれていない問題では, 勧めずに何を
+    書くかを伝えることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    llm = FakeLlm()
+    empty = new_problem("x")
+    owner = advise(empty, question_id="issue.owner", open_writer=llm)
+    number = advise(empty, question_id="issue.kpi.current", open_writer=llm)
+    early = advise(empty, question_id="ml.use", open_writer=llm)
+
+    assert owner["text"].startswith("この答えは、今の設定からは決められません")
+    assert number["text"].startswith("この答えは、今の設定からは決められません")
+    assert early["text"].startswith("先に「何に困っていますか」に答えて")
+    assert llm.asked == []
+
+
+def test_pairs_are_not_recommended() -> None:
+    """
+    段のつなぎと, ほかの段から受け取るもののように, いくつもの組を書く問い
+    では, 1 つを勧めずに何を書くかを伝えることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    linked = add_part(example_problem("総菜を作る量"), "作る人数")
+    received = add_part(problem_of(DEFECT), "腕の動き")
+    for key, value in ARM.items():
+        received = answer(received, f"ml.parts.1.{key}", value)
+    llm = FakeLlm()
+
+    for problem, key in [(linked, "from"), (received, "uses")]:
+        advice = advise(
+            problem, question_id=f"ml.parts.1.{key}", open_writer=llm
+        )
+        assert advice["text"].startswith("この答えは、今の設定からは")
+        assert advice["values"] == []
+    assert llm.asked == []
+
+
+def test_columns_come_from_the_data() -> None:
+    """
+    列を選ぶ問いでは, その段のデータの列だけから選ばせ, 列を書いていなけれ
+    ば, 列の名前を作らないことを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    single = example_problem("総菜を作る量")
+    problem = add_part(single, "作る人数")
+    columns = single["information"]["columns"]
+    llm = FakeLlm(("日ごとの売れ行きを知りたい", "ので、"), f"{columns[0]}」")
+    first = advise(
+        problem, question_id=f"{PART}.target.column", open_writer=llm
+    )
+    empty = advise(
+        answer(single, "information.columns", []),
+        question_id=f"{PART}.target.column", open_writer=FakeLlm()
+    )
+    listed = advise(
+        single, question_id="information.columns", open_writer=FakeLlm()
+    )
+
+    assert first["values"] == [columns[0]]
+    assert set(llm.offered[0]) <= {f"{column}」" for column in columns}
+    for advice in (empty, listed):
+        assert advice["text"].startswith("この答えは、今の設定からは")
+        assert advice["values"] == []
+
+
+def test_needed_value_is_told() -> None:
+    """
+    選んだ後に値も入れる選択肢を勧めるときは, その値は決められないと伝える
+    ことを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    advice = advise(
+        example_problem("総菜を作る量"), question_id="action.current",
+        open_writer=FakeLlm(("曜日で売れ方が違う", "ので、"), "k 期前と同じ」")
+    )
+
+    assert advice["text"] == (
+        "今の問題は曜日で売れ方が違うので、「k 期前と同じ」を選びましょう。"
+        "ただし、「期の数 k (1 以上の整数)」は今の設定からは決められないので、"
+        "根拠のある値を入れてください。"
+    )
+    assert advice["values"] == ["lag"]
+
+
+@pytest.mark.parametrize("name", list(EXAMPLES))
+def test_every_question_gets_advice(name: str) -> None:
+    """
+    例の全ての問いで, 何を入れるかを聞くと返事が返ることを確かめる関数
+
+    Parameters
+    ----------
+    name: str
+        ML-Quest の例の名前
+
+    Returns
+    ----------
+    None
+    """
+    problem = example_problem(name)
+    for question in questions(problem):
+        if question["applies"]:
+            advice = advise(
+                problem, question_id=question["id"], open_writer=FirstLlm()
+            )
+            assert advice["text"].endswith(("。", "…"))
+
+
+def test_words_are_recommended() -> None:
+    """
+    文で答える問いに文を勧め, 問いの題を写しただけの文は勧めないことを確か
     める関数
 
     Parameters
@@ -94,16 +618,55 @@ def test_next_question_is_used_when_not_given() -> None:
     ----------
     None
     """
-    llm = FakeLlm("返事")
-    advice = advise(new_problem("x"), generate=llm)
+    problem = problem_of(DEFECT)
+    texts = [
+        advise(problem, question_id=f"{PART}.baseline", open_writer=FakeLlm(
+            ("今は人が目で見ている", "ので、"), written
+        ))["text"] for written in [
+            ("人の目での検査", "」"), ("機械学習を使わない比べる相手", "」"),
+            ("人の目", ""), ("このアプリで作れるモデル", "」")
+        ]
+    ]
 
-    assert advice["question_id"] == "issue.kind"
-    assert llm.asked[0][1].endswith(MESSAGE)
+    assert texts[0] == (
+        "今の問題は今は人が目で見ているので、「人の目での検査」を入れましょう。"
+    )
+    assert all(
+        text.startswith("この答えは、今の設定からは決められません")
+        for text in texts[1:]
+    )
 
 
-def test_problem_is_only_read() -> None:
+@pytest.mark.parametrize("words", [
+    "問い合わせに対応する担当者", "アプリの通知を送る会員",
+    "コードの変更の差分"
+])
+def test_ordinary_words_are_kept(words: str) -> None:
     """
-    勧めた答えを, 問題の設定に書き込まないことを確かめる関数
+    作れるかどうかの語に似た語が入った, 普通の答えを勧められることを確かめる
+    関数
+
+    Parameters
+    ----------
+    words: str
+        LLM が勧める文
+
+    Returns
+    ----------
+    None
+    """
+    advice = advise(
+        problem_of(DEFECT), question_id=f"{PART}.baseline",
+        open_writer=FakeLlm(("人が見ている", "ので、"), (words, "」"))
+    )
+
+    assert advice["text"].endswith(f"「{words}」を入れましょう。")
+
+
+def test_filling_is_refused() -> None:
+    """
+    代わりに答えを入れるように頼まれたら断り, 問題の設定を変えないことを確か
+    める関数
 
     Parameters
     ----------
@@ -113,11 +676,80 @@ def test_problem_is_only_read() -> None:
     ----------
     None
     """
-    problem = churn_problem()
+    problem = problem_of(DEFECT)
     before = copy.deepcopy(problem)
-    advise(problem, generate=FakeLlm("「はい」を選びましょう。"))
+    advice = advise(problem, "全部入れて", f"{PART}.method", FakeLlm(
+        kind_name("fill"), ("写真が少ない", "ので、"), "一部を微調整」"
+    ))
 
+    assert advice["text"].startswith("答えを代わりに入れることはできません。")
     assert problem == before
+
+
+def test_meaning_uses_the_help() -> None:
+    """
+    言葉の意味は問いの説明を渡して説明させ, 書き終えていない文は返さないこと
+    を確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    llm = FakeLlm(kind_name("meaning"), ("向きのことです。それは", ""))
+    advice = advise(new_problem("x"), "何のこと？", "issue.kpi.better", llm)
+    cut = advise(new_problem("x"), "何のこと？", "issue.kpi.better", FakeLlm(
+        kind_name("meaning"), ("向きの", "")
+    ))
+
+
+    assert advice["text"] == "向きのことです。"
+    assert "指標の向き。" in llm.asked[1][1]
+    assert cut["text"] == "指標の向き。"
+
+
+@pytest.mark.parametrize("written, kept", [
+    ("最後の層だけを学習することです。", True),
+    ("「全体を微調整」は、全ての層を学習することです。", True),
+    ("一から学習は、重みを初めから決めることです。", True),
+    # 作れるかどうかを LLM が言う文
+    ("最後の層だけの学習です。この課題はアプリで学習できます。", False),
+    ("このまま学習を始められます。", False),
+    # 選択肢に無いものを勧める文
+    ("ResNet-50 を選びましょう。", False),
+    ("「ViT」がおすすめです。", False),
+    ("「ViT」のことです。", False),
+    ("ViT が合います。", False),
+    # 質問を取り違えて, はいかいいえで答えた文
+    ("はい、できます。", False)
+])
+def test_meaning_only_explains(written: str, kept: bool) -> None:
+    """
+    言葉の意味の質問で, LLM が何かを勧めるか, 作れるかどうかに触れたら, 問
+    いの説明をそのまま返すことを確かめる関数
+
+    Parameters
+    ----------
+    written: str
+        LLM が書いた文
+    kept: bool
+        その文を返すか
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of(DEFECT)
+    key = f"{PART}.method"
+    question = next(item for item in questions(problem) if item["id"] == key)
+    advice = advise(problem, "どういう意味？", key, FakeLlm(
+        kind_name("meaning"), (written, "\n")
+    ))
+
+    assert advice["text"] == (written if kept else question["help"])
 
 
 def test_command_prints_the_advice(
@@ -142,16 +774,16 @@ def test_command_prints_the_advice(
     None
     """
     file = tmp_path / "problem.yaml"
-    save_problem(churn_problem(), file)
+    save_problem(problem_of(DEFECT), file)
     before = file.read_bytes()
-    llm = FakeLlm("「はい」を選びましょう。")
-    monkeypatch.setattr("ml_advisor.llm.generate", llm)
+    llm = FakeLlm(kind_name("empty"))
+    monkeypatch.setattr("ml_advisor.llm.open_writer", llm)
 
-    code = main([str(file), "使うべき？", "--question", "ml.use"])
+    code = main([str(file), "空でいい？", "--question", "ml.use"])
 
     assert code == 0
-    assert capsys.readouterr().out == "「はい」を選びましょう。\n"
-    assert "使うべき？" in llm.asked[0][1]
+    assert capsys.readouterr().out.startswith("この問いは必須なので")
+    assert "空でいい？" in llm.asked[0][1]
     assert file.read_bytes() == before
 
 
@@ -173,18 +805,18 @@ def test_question_can_be_written_last(
     None
     """
     file = tmp_path / "problem.yaml"
-    save_problem(churn_problem(), file)
-    llm = FakeLlm("返事")
-    monkeypatch.setattr("ml_advisor.llm.generate", llm)
+    save_problem(problem_of(DEFECT), file)
+    llm = FakeLlm(kind_name("empty"))
+    monkeypatch.setattr("ml_advisor.llm.open_writer", llm)
 
-    assert main([str(file), "--question", "ml.use", "使うべき？"]) == 0
-    assert llm.asked[0][1].endswith("使うべき？")
+    assert main([str(file), "--question", "ml.use", "空でいい？"]) == 0
+    assert "空でいい？" in llm.asked[0][1]
 
 
 @pytest.mark.parametrize("args, said", [
     (["nothing.yaml"], "nothing.yaml が見つかりません。"),
     (["problem.yaml", "--question", "ml.typo"], "今の問題にはありません"),
-    (["problem.yaml"], "モデルがありません"),
+    (["problem.yaml", "作れる？"], "モデルがありません"),
     (["broken.yaml"], "broken.yaml を読めません。"),
     (["sjis.yaml"], "sjis.yaml を読めません。"),
     (["closed.yaml"], "closed.yaml を開けません。"),
@@ -215,13 +847,13 @@ def test_command_tells_what_is_wrong(
     ----------
     None
     """
-    save_problem(churn_problem(), tmp_path / "problem.yaml")
+    save_problem(problem_of(DEFECT), tmp_path / "problem.yaml")
     (tmp_path / "broken.yaml").write_text("name: [", encoding="utf-8")
     (tmp_path / "sjis.yaml").write_bytes("name: 解約".encode("cp932"))
     (tmp_path / "other.yaml").write_text("name: x", encoding="utf-8")
     (tmp_path / "closed.yaml").touch(mode=0o000)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("ml_advisor.llm.generate", raise_missing)
+    monkeypatch.setattr("ml_advisor.llm.open_writer", raise_missing)
 
     code = main(args)
     shown = capsys.readouterr()
@@ -232,7 +864,7 @@ def test_command_tells_what_is_wrong(
     assert "Traceback" not in shown.err
 
 
-def raise_missing(system: str, user: str) -> str:
+def raise_missing(system: str, user: str) -> nullcontext:
     """
     モデルの無い PC の LLM の代わりの関数
 
