@@ -52,4 +52,7 @@ def test_quest_is_not_pinned() -> None:
     listed = re.search(r"^dependencies = \[(.*?)\]", text, re.M | re.S)
 
     assert listed is not None
-    assert re.findall(r'"([^"]+)"', listed.group(1)) == ["ml-quest>=0.1.6"]
+    assert [
+        item for item in re.findall(r'"([^"]+)"', listed.group(1))
+        if item.startswith("ml-quest")
+    ] == ["ml-quest>=0.1.6"]

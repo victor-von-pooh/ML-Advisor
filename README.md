@@ -18,6 +18,31 @@ pip install \
 
 Python 3.10 以上. ML-Quest は PyPI に無いので, 同じコマンドで `main` から入れる. 並べ忘れると, pip は ML-Quest を PyPI で探し, 見つからずに止まる. uv で入れる場合は `pyproject.toml` の `[tool.uv.sources]` が効くので, 並べなくてよい.
 
+相談に答える LLM は Apple silicon の Mac と Python 3.11 以上で動く. LLM を動かすライブラリとモデル (約 3 GB) を 1 度だけ入れる.
+
+```bash
+pip install "mlx-lm>=0.32"
+hf download mlx-community/Qwen3.5-4B-MLX-4bit
+```
+
+## 使い方
+
+問題の設定のファイルと質問を渡すと, 返事が返る. 返事は Mac の中だけで作る. 端末のコマンドは 1 回ごとにモデルを読み込むので, メモリの空きが少ないと 10 秒以上かかる. Python から続けて聞くときは, 2 回目から数秒で返る.
+
+```bash
+ml-advisor problem.yaml "作り方は何を選ぶとよいですか？" --question ml.parts.0.method
+```
+
+`--question` は迷っている問いの識別子で, `problem.yaml` のキーを「.」でつないだもの. 書かなければ次に答える問いになる. Python からは次のように使う.
+
+```python
+from ml_advisor import advise
+from ml_quest import load_problem
+
+advice = advise(load_problem("problem.yaml"), "作り方は何を選ぶとよいですか？")
+print(advice["text"])
+```
+
 ## 開発
 
 ```bash

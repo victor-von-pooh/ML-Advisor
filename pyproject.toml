@@ -11,13 +11,21 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
-    "ml-quest>=0.1.6"
+    "ml-quest>=0.1.6",
+    "pyyaml"
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest"
 ]
+# LLM を動かす部分. mlx-lm は Apple silicon の Mac でだけ動き, Python 3.11 以上が必要
+llm = [
+    "mlx-lm>=0.32; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'"
+]
+
+[project.scripts]
+ml-advisor = "ml_advisor.cli:main"
 
 # ML-Quest は PyPI に無いので, リポジトリの main から取る
 # (uv が読む. pip は読まないので, README の導入のとおり git の URL で並べて入れる)
