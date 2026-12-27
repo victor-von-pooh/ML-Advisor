@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ml-advisor"
+version = "0.1.0"
+description = "問題の設定で何を入れるか迷ったときに, 手元の PC の LLM が端的に勧めるライブラリ"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "ml-quest>=0.1.6"
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest"
+]
+
+# ML-Quest は PyPI に無いので, リポジトリの main から取る
+# (uv が読む. pip は読まないので, README の導入のとおり git の URL で並べて入れる)
+[tool.uv.sources]
+ml-quest = { git = "https://github.com/victor-von-pooh/ML-Quest.git" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

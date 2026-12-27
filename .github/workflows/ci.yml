@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 変えたファイルを見て, 下の test を流すかを決める
+  # (決まりは .github/changes.sh). 飛ばしたジョブは skipped として結果に残る.
+  # PR は base と PR の head をマージしたコミットで動くので, 1 つ前のコミット (base) との差を見る.
+  # main への push では全てを流す
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      test: ${{ steps.changes.outputs.test }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      # shell を書くと pipefail が付く. git diff が失敗したときに, 変更なしとして
+      # テストを飛ばさないため
+      - id: changes
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            git diff --name-only --no-renames HEAD^1 HEAD | bash .github/changes.sh | tee -a "$GITHUB_OUTPUT"
+          else
+            bash .github/changes.sh --all | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # ML-Quest は PyPI に無く, pip は pyproject.toml の tool.uv.sources を読まないので,
+      # リポジトリの main を git の URL で並べる
+      - run: >-
+          pip install
+          "ml-quest @ git+https://github.com/victor-von-pooh/ML-Quest.git"
+          -e ".[dev]"
+      - run: pytest -q
+      # 1 行 79 文字以内 (CODING_STYLE.md. 日本語も 1 文字と数える)
+      - name: 行の長さの確認
+        run: |
+          python - <<'PY'
+          import pathlib
+          import sys
+
+          long = [
+              f"{path}:{number}"
+              for path in sorted(pathlib.Path(".").glob("[st]*/**/*.py"))
+              for number, line in enumerate(
+                  path.read_text(encoding="utf-8").splitlines(), 1
+              )
+              if len(line) > 79
+          ]
+          print("\n".join(long))
+          sys.exit(1 if long else 0)
+          PY
