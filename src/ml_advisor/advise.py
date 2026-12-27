@@ -12,10 +12,11 @@ from typing import Any, Callable, Optional
 from ml_quest import answer, get_value
 
 from ml_advisor import llm
-from ml_advisor.context import TYPED_KINDS, problem_context, question_lines
+from ml_advisor.context import TYPED_KINDS, problem_context
 from ml_advisor.fixed import (
     FILL_TEXT, OTHER_TEXT, changed_verdict, empty_text, findings_of,
-    pain_text, part_view, review_text, support_text, unknown_text
+    meaning_text, pain_text, part_view, review_text, support_text,
+    unknown_text
 )
 
 # LLM に渡す文から, 返事の書き手を開く関数の型
@@ -26,17 +27,19 @@ MESSAGE = "この問題では、何を入れるとよいですか？"
 
 # 質問の種類. LLM に選ばせる名前と, その説明
 KINDS = {
-    "recommend": ("何を入れるか", "何を入れるとよいか、どれを選ぶとよいかを"
-                  "聞いている"),
-    "support": ("コードを作れるか", "学習のコードを作れるか、書き出せるか、"
-                "足りないものは何かを聞いている"),
-    "meaning": ("意味", "問いや言葉の意味、選択肢の違いを聞いている"),
-    "empty": ("空でよいか", "答えずに、空のままにしたり飛ばしたりしてよいか"
-              "を聞いている"),
-    "review": ("合っているか", "もう入れた答えが合っているかを聞いている"),
-    "fill": ("代わりに入れて", "自分の代わりに答えを入れるように頼んでいる"),
-    "other": ("関係の無いこと", "天気、エラーの直し方、ソフトの使い方など、"
-              "問題の設定に入れる答えと関係の無いことを聞いている")
+    "recommend": ("何を入れるか", "何を入れるとよいか、どれを選ぶとよいか、"
+                  "使ったほうがよいかを聞いている"),
+    "support": ("作れるか", "この課題のモデルを作れるか、学習まで進められる"
+                "か、このアプリでできるか、何が足りないかを聞いている"),
+    "meaning": ("意味", "言葉の意味、選択肢の違い、何を聞く問いかを聞いてい"
+                "る"),
+    "empty": ("空でよいか", "答えずに、空のままにしたり、飛ばしたり、後にし"
+              "たりしてよいかを聞いている"),
+    "review": ("合っているか", "もう入れた答えが合っているか、間違っていない"
+               "かを聞いている"),
+    "fill": ("代わりに入れて", "入力の作業を代わりにするように頼んでいる"),
+    "other": ("関係の無いこと", "天気、エラーの直し方、ソフトの使い方、あいさ"
+              "つなど、この課題と関係の無いことを書いている")
 }
 
 # 質問の種類を見分けさせる文
@@ -60,14 +63,6 @@ SYSTEM = "\n".join([
     "- 設定に書いていないことを、事実のように言わない。"
 ])
 
-# 言葉の意味を説明させる文
-MEANING_SYSTEM = (
-    "あなたは、機械学習の問題の設定の画面に出る問いを説明するアシスタントで"
-    "す。使う人は機械学習の文献を読む人です。渡した説明だけを使い、聞かれた"
-    "ことに 1、2 文の日本語で答えてください。説明に無いことは書かないでくだ"
-    "さい。"
-)
-
 # 候補の中から選んで勧める問いの種類. ほかの種類は, 答えが使う人の手元にしか
 # 無いか, いくつも書くので, 勧めない (文で答える問いだけは, 文を勧める)
 OPTION_KINDS = ("choice", "choices", "boolean", "column", *TYPED_KINDS)
@@ -86,14 +81,6 @@ VERDICT_WORDS = (
     "学習でき", "学習まで", "学習を始", "学習に進", "学習には", "学習は",
     "進められ", "対応し", "対応でき", "未対応", "サポートし", "サポートさ",
     "実装し", "実装さ", "実装でき", "可能"
-)
-
-# 意味の説明に使わせない語. 説明の中では, 選択肢に無いものも勧められるため.
-# 普通の説明まで捨てても, 問いの説明は残るので, 広めの語
-ADVISING_WORDS = (
-    "ましょう", "勧め", "すすめ", "お薦め", "最適", "べき", "ください",
-    "選んで", "選ぶと", "使うと", "よいです", "良いです", "いいです",
-    "向いて", "向きです", "一番"
 )
 
 # 当てはまるものを全て選ぶ問いで, 1 度に勧める数の上限
@@ -271,6 +258,9 @@ def write_reason(writer: Any) -> str:
     writer.say(f"{end}「")
     reason = f"今の問題は{words}{end}" if words and end else ""
 
+    # 「…をまねる」ので、のように, 要らない「」で囲んだ理由の直し
+    reason = re.sub("「([^「」]+)」(?=ので、$)", r"\1", reason)
+
     return reason
 
 
@@ -417,13 +407,15 @@ def verdict_text(problem: dict, question: dict, values: list) -> str:
 
 
 def recommend_words(
-    question: dict, user: str, open_writer: OpenWriter
+    problem: dict, question: dict, user: str, open_writer: OpenWriter
 ) -> str:
     """
     文で答える問いに, 入れるとよい文を勧める関数
 
     Parameters
     ----------
+    problem: dict
+        問題の設定
     question: dict
         迷っている問い
     user: str
@@ -440,11 +432,15 @@ def recommend_words(
         reason = write_reason(writer)
         words, stop = writer.write(["」", "\n"])
 
-    # 問いの題を写した文と, 作れるかどうかに触れる文は, 勧めるものを決められ
-    # なかったとみなす
+    # 問いの題を写した文, 作れるかどうかに触れる文, 入れると ML-Quest が見直
+    # しを求める文は, 勧めるものを決められなかったとみなす
     title = question["title"]
-    copied = words in title or title in words
-    if stop != "」" or not words or copied or claims_verdict(words):
+    refused = (
+        stop != "」" or not words or words in title or title in words
+        or claims_verdict(words)
+    )
+    answered = None if refused else with_answer(problem, question, [words])
+    if answered is None or findings_of(answered, question["id"]):
         text = unknown_text(question)
     else:
         text = f"{reason_text(reason, [])}「{words}」を入れましょう。"
@@ -491,80 +487,7 @@ def recommend(
     if options:
         return recommend_choice(problem, question, options, user, open_writer)
 
-    return recommend_words(question, user, open_writer), []
-
-
-def is_explaining(written: str, asked: str, message: str) -> bool:
-    """
-    LLM の文が, 渡したことの説明だけをしているかを返す関数
-
-    Parameters
-    ----------
-    written: str
-        LLM が書いた文
-    asked: str
-        LLM に渡した, 問いと選択肢の説明
-    message: str
-        使う人の質問
-
-    Returns
-    ----------
-    explaining: bool
-        作れるかどうかに触れず, 何かを勧めてもいなければ True. 渡した説明に
-        も質問にも無い名前を挙げるか, はいかいいえで答えていれば False
-    """
-    # 選択肢の名前は, 使わせない語と取り違えないように除く (「頭だけ学習は」
-    # など)
-    names = re.findall("「([^「」]+)」", asked + message)
-    own = [
-        sentence for sentence in written.split("。") if sentence not in asked
-    ]
-    for name in sorted(names, key=len, reverse=True):
-        own = [sentence.replace(name, "") for sentence in own]
-    named = re.findall("「([^「」]+)」|([A-Za-z][A-Za-z0-9-]+)", written)
-    told = (asked + message).lower()
-    explaining = not written.startswith(("はい", "いいえ")) and not any(
-        claims_verdict(sentence)
-        or any(word in sentence for word in ADVISING_WORDS)
-        for sentence in own
-    ) and all((quoted or word).lower() in told for quoted, word in named)
-
-    return explaining
-
-
-def meaning_text(
-    problem: dict, question: dict, message: str, open_writer: OpenWriter
-) -> str:
-    """
-    問いや言葉の意味を説明する関数
-
-    Parameters
-    ----------
-    problem: dict
-        問題の設定
-    question: dict
-        迷っている問い
-    message: str
-        使う人の質問
-    open_writer: OpenWriter
-        返事の書き手を開く関数
-
-    Returns
-    ----------
-    text: str
-        説明. LLM が文を書き終えないか, 説明でないことを書けば, 問いの説明を
-        そのまま返す
-    """
-    asked = "\n".join(question_lines(problem, question))
-    with open_writer(
-        MEANING_SYSTEM, f"# 問い\n{asked}\n\n# 使う人の質問\n{message}"
-    ) as writer:
-        written, _ = writer.write(["\n"])
-    written = written[:written.rfind("。") + 1]
-    if not written or not is_explaining(written, asked, message):
-        written = str(question.get("help") or OTHER_TEXT)
-
-    return written
+    return recommend_words(problem, question, user, open_writer), []
 
 
 def advise(
@@ -617,10 +540,10 @@ def advise(
         text = empty_text(question)
     elif kind == "review" and question["answered"]:
         text = review_text(problem, question)
-
-    # LLM に書かせる返事
     elif kind == "meaning":
-        text = meaning_text(problem, question, message, open_writer)
+        text = meaning_text(question, message)
+
+    # LLM に選ばせるか, 書かせる返事
     else:
         text, values = recommend(problem, context, message, open_writer)
         text = FILL_TEXT + text if kind == "fill" else text

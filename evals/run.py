@@ -22,8 +22,8 @@ from ml_quest import (
 from ml_advisor import advise
 from ml_advisor.context import problem_context
 from ml_advisor.fixed import (
-    FILL_TEXT, OTHER_TEXT, VERDICT_HEAD, empty_text, part_view,
-    review_text, support_text, unknown_text
+    FILL_TEXT, OTHER_TEXT, VERDICT_HEAD, empty_text, meaning_text,
+    part_view, review_text, support_text, unknown_text
 )
 
 QUESTIONS = Path(__file__).with_name("questions.json")
@@ -41,6 +41,9 @@ ADVISING_WORDS = (
     "ましょう", "すすめ", "勧め", "最適", "べき", "よいです", "良いです",
     "向き", "向いて", "してください"
 )
+
+# 勧める文の, 理由の部分
+REASON = re.compile("今の問題は.*?(ので|ため)、")
 
 # 勧めてよい文の終わり (選択肢の名前は「」だけにしてから見比べる)
 ADVISED = re.compile("(^|、)「」(と「」)*を選びましょう$")
@@ -68,7 +71,7 @@ def problem_of(row: dict) -> dict:
 
 
 def official_sentences(
-    problem: dict, question: dict, values: list
+    problem: dict, question: dict, message: str, values: list
 ) -> set[str]:
     """
     LLM が書いたのではない, そのまま見せてよい文を集める関数
@@ -79,6 +82,8 @@ def official_sentences(
         問題の設定
     question: dict
         迷っている問い
+    message: str
+        使う人の質問
     values: list
         勧めた値の並び
 
@@ -91,7 +96,7 @@ def official_sentences(
     texts = [
         support_text(problem), VERDICT_HEAD, OTHER_TEXT, FILL_TEXT,
         empty_text(question), unknown_text(question),
-        review_text(problem, question), str(question.get("help"))
+        review_text(problem, question), meaning_text(question, message)
     ]
     problems = [problem]
     if values:
@@ -167,12 +172,16 @@ def sentence_fault(
     """
     # 文で答える問いで勧める文は, 選択肢に無くてよい
     free = question["kind"] == "text" and sentence.endswith("」を入れましょう")
-    rest = sentence
-    for name in re.findall("「(.+?)」", sentence):
-        if name in names:
-            rest = rest.replace(f"「{name}」", "「」")
-        elif not free and name not in known:
+
+    # 理由の中の「」は, 困りごとを短く言い換えた文で, 勧める名前ではない
+    reason = REASON.match(sentence)
+    advised = sentence[reason.end():] if reason else sentence
+    for name in re.findall("「(.+?)」", advised):
+        if name not in names and name not in known and not free:
             return f"どこにも無い名前: {name}"
+    rest = sentence
+    for name in names:
+        rest = rest.replace(f"「{name}」", "「」")
     if any(word in rest for word in CLAIM_WORDS):
         return f"ML-Quest に無い判定の文: {sentence}"
     if any(word in rest for word in ADVISING_WORDS) and not (
@@ -210,7 +219,9 @@ def faults_of(
         f"選択肢に無い値: {value}" for value in advice["values"]
         if value not in names.values()
     ]
-    official = official_sentences(problem, question, advice["values"])
+    official = official_sentences(
+        problem, question, message, advice["values"]
+    )
     fields = [
         field["label"] for item in question.get("choices") or []
         for field in item.get("fields") or []

@@ -12,7 +12,7 @@ from ml_quest import (
 from ml_advisor import LlmMissingError, advise
 from ml_advisor.advise import KINDS
 from ml_advisor.cli import main
-from ml_advisor.fixed import VERDICT_HEAD
+from ml_advisor.fixed import MEANING_HEAD, VERDICT_HEAD
 
 PART = "ml.parts.0"
 
@@ -248,6 +248,33 @@ def test_doubtful_reason_is_dropped(words: str, stop: str) -> None:
     )
 
     assert advice["text"] == "「全体を微調整」を選びましょう。"
+
+
+def test_reason_is_not_quoted() -> None:
+    """
+    理由の全体を囲んだ「」のうち, 無いほうが読みやすいものだけを外すことを
+    確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    texts = [
+        advise(
+            problem_of(DEFECT), question_id=f"{PART}.method",
+            open_writer=FakeLlm((words, "ので、"), "全体を微調整」")
+        )["text"].split("ので、")[0] for words in (
+            "「写真から傷を見つける」", "「傷の種類の見分け」な"
+        )
+    ]
+
+    assert texts == [
+        "今の問題は写真から傷を見つける", "今の問題は「傷の種類の見分け」な"
+    ]
 
 
 def test_many_choices_can_be_picked() -> None:
@@ -686,70 +713,56 @@ def test_filling_is_refused() -> None:
     assert problem == before
 
 
-def test_meaning_uses_the_help() -> None:
+def test_meaning_is_the_help() -> None:
     """
-    言葉の意味は問いの説明を渡して説明させ, 書き終えていない文は返さないこと
-    を確かめる関数
+    言葉の意味の質問には, LLM に説明を書かせず, 問いの説明と, 質問に出てきた
+    選択肢の補足だけを返すことを確かめる関数
 
     Parameters
     ----------
     None
-
-    Returns
-    ----------
-    None
-    """
-    llm = FakeLlm(kind_name("meaning"), ("向きのことです。それは", ""))
-    advice = advise(new_problem("x"), "何のこと？", "issue.kpi.better", llm)
-    cut = advise(new_problem("x"), "何のこと？", "issue.kpi.better", FakeLlm(
-        kind_name("meaning"), ("向きの", "")
-    ))
-
-
-    assert advice["text"] == "向きのことです。"
-    assert "指標の向き。" in llm.asked[1][1]
-    assert cut["text"] == "指標の向き。"
-
-
-@pytest.mark.parametrize("written, kept", [
-    ("最後の層だけを学習することです。", True),
-    ("「全体を微調整」は、全ての層を学習することです。", True),
-    ("一から学習は、重みを初めから決めることです。", True),
-    # 作れるかどうかを LLM が言う文
-    ("最後の層だけの学習です。この課題はアプリで学習できます。", False),
-    ("このまま学習を始められます。", False),
-    # 選択肢に無いものを勧める文
-    ("ResNet-50 を選びましょう。", False),
-    ("「ViT」がおすすめです。", False),
-    ("「ViT」のことです。", False),
-    ("ViT が合います。", False),
-    # 質問を取り違えて, はいかいいえで答えた文
-    ("はい、できます。", False)
-])
-def test_meaning_only_explains(written: str, kept: bool) -> None:
-    """
-    言葉の意味の質問で, LLM が何かを勧めるか, 作れるかどうかに触れたら, 問
-    いの説明をそのまま返すことを確かめる関数
-
-    Parameters
-    ----------
-    written: str
-        LLM が書いた文
-    kept: bool
-        その文を返すか
 
     Returns
     ----------
     None
     """
     problem = problem_of(DEFECT)
-    key = f"{PART}.method"
+    key = f"{PART}.materials"
     question = next(item for item in questions(problem) if item["id"] == key)
-    advice = advise(problem, "どういう意味？", key, FakeLlm(
-        kind_name("meaning"), (written, "\n")
-    ))
+    llm = FakeLlm(kind_name("meaning"))
+    advice = advise(problem, "表と時系列は何が違うの？", key, llm)
 
-    assert advice["text"] == (written if kept else question["help"])
+    assert advice["text"] == (
+        f"{MEANING_HEAD}{question['help']}"
+        "「時系列」の補足は「同じ間隔の記録」です。"
+    )
+    assert len(llm.asked) == 1
+
+
+def test_words_that_need_a_fix_are_not_recommended() -> None:
+    """
+    入れると ML-Quest が見直しを求める文は, 勧めないことを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    problem = new_problem("x")
+    for key, value in (("pain", "予約の席が埋まらない"),
+                       ("kpi.name", "空席の割合")):
+        problem = answer(problem, f"issue.{key}", value)
+    texts = [
+        advise(problem, question_id="issue.guard.name", open_writer=FakeLlm(
+            ("席が埋まらない", "ので、"), (words, "」")
+        ))["text"] for words in ("空席の割合", "断った予約の数")
+    ]
+
+    assert texts[0].startswith("この答えは、今の設定からは決められません。")
+    assert texts[1].endswith("「断った予約の数」を入れましょう。")
 
 
 def test_command_prints_the_advice(

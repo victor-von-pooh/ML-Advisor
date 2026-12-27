@@ -32,6 +32,9 @@ USED_LATER = (*DECIDING, "materials")
 # す」のような文もあり, 「ただし」でつなぐと意味が逆になるため
 VERDICT_HEAD = "学習のコードについては、次のとおりです。"
 
+# 言葉の意味の質問への返事の初めの文
+MEANING_HEAD = "問いの説明には、次のように書いてあります。"
+
 # 問いの説明を返事に入れるときの長さの上限 (文字)
 HELP_LIMIT = 160
 
@@ -189,6 +192,40 @@ def unknown_text(question: dict) -> str:
     text = "この答えは、今の設定からは決められません。"
     if question.get("help"):
         text += f"問いの説明: {shorten(str(question['help']), HELP_LIMIT)}"
+
+    return text
+
+
+def meaning_text(question: dict, message: str) -> str:
+    """
+    問いや言葉の意味の返事を作る関数
+
+    LLM に説明させると, もっともらしい間違いを見分ける方法が無いので,
+    ML-Quest にある説明だけを見せる
+
+    Parameters
+    ----------
+    question: dict
+        迷っている問い
+    message: str
+        使う人の質問
+
+    Returns
+    ----------
+    text: str
+        問いの説明. 質問に出てきた選択肢に補足があれば, それも添える
+    """
+    text = f"{MEANING_HEAD}{question.get('help') or question['title']}"
+
+    # 「時系列 (同じ間隔の記録)」のように, 名前の後ろの括弧に書いた補足と注記
+    for choice in question.get("choices") or []:
+        name, _, detail = str(choice.get("label", "")).partition(" (")
+        notes = [detail.removesuffix(")"), str(choice.get("note") or "")]
+        if name and name in message:
+            text += "".join(
+                f"「{name}」の補足は「{note.removesuffix('。')}」です。"
+                for note in notes if note
+            )
 
     return text
 
