@@ -25,7 +25,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 2
+      # shell を書くと pipefail が付く. git diff が失敗したときに, 変更なしとして
+      # テストを飛ばさないため
       - id: changes
+        shell: bash
         env:
           EVENT: ${{ github.event_name }}
         run: |
