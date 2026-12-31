@@ -4,6 +4,7 @@ LLM を使わずに, ML-Quest の判定と問いの説明から返事を作る
 学習のコードを作れるか, 空のままでよいか, 今の答えに直す点があるかは,
 ML-Quest が正しい答えを持つので, LLM に答えさせない
 """
+import copy
 from typing import Optional
 
 from ml_quest import (
@@ -32,8 +33,11 @@ USED_LATER = (*DECIDING, "materials")
 # す」のような文もあり, 「ただし」でつなぐと意味が逆になるため
 VERDICT_HEAD = "学習のコードについては、次のとおりです。"
 
-# 雛形を選ぶ問いで, 合う雛形が 1 つだけのときに, 勧めるものの前に置く文
-FITTING_HEAD = "今の課題に合う雛形は 1 つだけなので、"
+# 雛形を選ぶ問いで, LLM に選ばせずに合う雛形を勧めるときの, 初めの文
+FITTING_HEAD = "今の課題に合う雛形があるので、"
+
+# 雛形を選ぶ問いの, どの雛形も使わない答え
+NO_TEMPLATE = "own"
 
 # 言葉の意味の質問への返事の初めの文
 MEANING_HEAD = "問いの説明には、次のように書いてあります。"
@@ -165,21 +169,20 @@ def review_text(problem: dict, question: dict) -> str:
     Returns
     ----------
     text: str
-        ML-Quest の確認の文. 直す点が無ければ, 無いことを伝える文. 必須の
-        問いが残っていれば, 後で見つかることがあるとも伝える
+        ML-Quest の確認の文. 直す点が無ければ, 無いことを伝える文. 合う雛
+        形があるのに使わない答えなら, 合う雛形の文
     """
     found = findings_of(problem, question["id"])
-    waiting = any(
-        item["applies"] and item["required"] and not item["answered"]
-        for item in questions(problem)
-    )
+    fitting = fitting_support(problem, question["id"])
+    if fitting and question["value"] == NO_TEMPLATE:
+        found.append(fitting["text"])
     if found:
         text = f"見直したほうがよい点があります。{''.join(found)}"
     else:
-        text = "アプリの確認では、今の答えに直す点は見つかっていません。"
-        text += (
-            "残りの問いに答えると、直す点が見つかることもあります。"
-        ) if waiting else ""
+        text = (
+            "アプリの確認では、今の答えに直す点は見つかっていません。ほかの"
+            "問いの答えを足すか変えると、見つかることもあります。"
+        )
 
     return text
 
@@ -286,9 +289,9 @@ def findings_of(problem: dict, question_id: str) -> list[str]:
     return messages
 
 
-def fitting_roles(problem: dict, question_id: str) -> list[str]:
+def fitting_support(problem: dict, question_id: str) -> Optional[dict]:
     """
-    雛形を選ぶ問いで, 課題に合うと ML-Quest が判定した雛形を集める関数
+    雛形を選ぶ問いで, 合う雛形があるときの ML-Quest の判定を返す関数
 
     合う雛形がある課題でも「合う雛形は無い」が選択肢に並ぶので, 判定と逆の
     ものを勧めないようにするため
@@ -302,22 +305,73 @@ def fitting_roles(problem: dict, question_id: str) -> list[str]:
 
     Returns
     ----------
-    roles: list[str]
-        雛形の値の並び. 雛形を選ぶ問いでないか, 合う雛形が無ければ空
+    support: Optional[dict]
+        ML-Quest の判定. 雛形を選ぶ問いでないか, 合う雛形が無ければ None
     """
-    support = form_support(
-        part_view(problem, question_id)
-    ) if question_id.endswith(".role") else None
-    roles = [
-        item["role"] for item in support["templates"]
-    ] if support and support["status"] == "ready" else []
+    if not question_id.endswith(".role"):
+        return None
 
-    return roles
+    # 「式で組み立てる」などが入っていると, 雛形が合うかは判定に出ないので,
+    # 雛形の答えを空にしてからの判定
+    view = copy.deepcopy(part_view(problem, question_id))
+    for part in (view.get("ml") or {}).get("parts") or []:
+        part["role"] = None
+    support = form_support(view)
+    fits = support is not None and support["status"] == "ready"
+
+    return support if fits else None
+
+
+def guides_to(support: dict, name: str) -> list[str]:
+    """
+    合う雛形があっても別の選択肢を選ぶ場合の, 案内の文を集める関数
+
+    Parameters
+    ----------
+    support: dict
+        ML-Quest の判定
+    name: str
+        選択肢の名前
+
+    Returns
+    ----------
+    notes: list[str]
+        その選択肢を案内する, ML-Quest の注意の文の並び
+    """
+    notes = [note for note in support["notes"] if f"「{name}」" in note]
+
+    return notes
+
+
+def is_fitting(support: dict, name: str, value: str) -> bool:
+    """
+    合う雛形があるときに, 勧めてよい選択肢かを返す関数
+
+    Parameters
+    ----------
+    support: dict
+        ML-Quest の判定 (合う雛形があるもの)
+    name: str
+        選択肢の名前
+    value: str
+        選択肢の値
+
+    Returns
+    ----------
+    fitting: bool
+        合う雛形か, ML-Quest が注意の文で案内している選択肢なら True
+    """
+    roles = [item["role"] for item in support["templates"]]
+    fitting = value in roles or (
+        value != NO_TEMPLATE and bool(guides_to(support, name))
+    )
+
+    return fitting
 
 
 def changed_verdict(before: dict, after: dict, question_id: str) -> str:
     """
-    勧める答えを入れると学習のコードを作れなくなるときの, 判定の文を返す関数
+    勧める答えと一緒に伝える, 学習のコードの判定の文を返す関数
 
     Parameters
     ----------
@@ -332,17 +386,23 @@ def changed_verdict(before: dict, after: dict, question_id: str) -> str:
     ----------
     text: str
         ML-Quest の判定の文. 1 文目だけでは, 段に分ければ作れるものを, その
-        まま作れると読み違えるので, 全文. 作れるか, 勧める答えで判定が変わら
-        なければ空. 雛形を選ぶ問いだけは, 判定が変わらなくても返す
+        まま作れると読み違えるので, 全文. 学習のコードを作れるときと, 勧める
+        答えで判定が変わらないときは空. 雛形を選ぶ問いでは, 合う雛形を勧める
+        ときだけ空
     """
     old, new = [
         form_support(part_view(problem, question_id))
         for problem in (before, after)
     ]
-    same = new == old and not question_id.endswith(".role")
-    if new is None or new["status"] in ("ready", "untrained") or same:
-        text = ""
+    if new is None:
+        quiet = True
+    elif question_id.endswith(".role"):
+        roles = [item["role"] for item in new["templates"]]
+        quiet = new["status"] == "ready" and (
+            get_value(after, question_id) in roles
+        )
     else:
-        text = VERDICT_HEAD + new["text"]
+        quiet = new["status"] in ("ready", "untrained") or new == old
+    text = "" if quiet else VERDICT_HEAD + new["text"]
 
     return text

@@ -28,6 +28,12 @@ ARM = {
     "shapes": ["motion"], "clues": ["human"]
 }
 
+# 質問と答えの組で言語モデルを調整する課題
+TUNED = {
+    "keeps": ["model"], "materials": ["text"], "shapes": ["text"],
+    "clues": ["labels"]
+}
+
 
 # 決めておいた順に, 種類, 文, 選択肢を返す LLM の代わり
 class FakeLlm:
@@ -199,6 +205,10 @@ def test_choice_comes_from_quest() -> None:
     # 作れるかどうかを LLM が言う理由
     ("学習のコードを書き出せる", "ので、"),
     ("このアプリでそのまま学習できる", "ので、"),
+    ("モデルをすぐに訓練できる", "ので、"),
+    # 理由の中で, 選択肢に無いものを勧める理由
+    ("ResNet を使う", "ので、"),
+    ("転移学習が最適な", "ので、"),
     # 書き終えなかった理由と, 長すぎる理由
     ("写真が少ない", ""),
     ("写真が少なく" * 20, "ので、")
@@ -387,7 +397,10 @@ def test_only_choice_needs_no_llm() -> None:
 @pytest.mark.parametrize("form", [
     DEFECT,
     {"keeps": ["model"], "materials": ["table"], "shapes": ["score"],
-     "clues": ["weak"]}
+     "clues": ["weak"]},
+    # 「合う雛形は無い」を選ぶと, 学習の要らない課題と判定される課題
+    {"keeps": ["answers"], "materials": ["table"], "shapes": ["class"],
+     "clues": ["unlearned"]}
 ])
 def test_fitting_template_is_recommended(form: dict) -> None:
     """
@@ -406,14 +419,90 @@ def test_fitting_template_is_recommended(form: dict) -> None:
     problem = problem_of(form)
     support = form_support(problem)
     roles = [item["role"] for item in support["templates"]]
-    names = [label_of(problem, "role", role) for role in roles]
+    name = label_of(problem, "role", roles[0])
     llm = FirstLlm()
     advice = advise(problem, question_id=f"{PART}.role", open_writer=llm)
 
     assert support["status"] == "ready"
     assert advice["values"] == roles[:1]
-    assert advice["text"].endswith(f"「{names[0]}」を選びましょう。")
+    assert advice["text"].endswith(f"「{name}」を選びましょう。")
     assert len(llm.asked) == (len(roles) > 1)
+
+
+@pytest.mark.parametrize("keeps", ["answers", "model"])
+def test_language_model_can_use_formulas(keeps: str) -> None:
+    """
+    言語モデルの調整では, 合う雛形と「式で組み立てる」の両方を候補にし, 雛形
+    を勧めるときは, どちらを選ぶかの案内も伝えることを確かめる関数
+
+    「式で組み立てる」が先に入っている課題でも, 「合う雛形は無い」は候補に
+    しない
+
+    Parameters
+    ----------
+    keeps: str
+        残したいもの
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of(TUNED | {"keeps": [keeps]})
+    names = [
+        label_of(problem, "role", role) for role in ("predict", "compose")
+    ]
+    texts = {}
+    for name in names:
+        llm = FakeLlm(("質問と答えの組がある", "ので、"), f"{name}」")
+        texts[name] = advise(
+            problem, question_id=f"{PART}.role", open_writer=llm
+        )["text"]
+        assert llm.offered == [[f"{item}」" for item in names]]
+    template, formula = [texts[name] for name in names]
+    support = form_support(answer(problem, f"{PART}.role", "compose"))
+
+    assert "ただし、" in template
+    assert f"「{names[1]}」を選ぶと" in template
+    assert formula.endswith(VERDICT_HEAD + support["text"])
+
+
+def test_each_part_has_its_own_template() -> None:
+    """
+    段に分けた問題では, 迷っている段に合う雛形を勧め, その段の判定を伝える
+    ことを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    missing = find_form("missing")
+    trial = {
+        "keeps": ["behavior"], "materials": ["environment"],
+        "shapes": ["motion"], "clues": ["reward"]
+    }
+    problem = add_part(add_part(problem_of(DEFECT), "動かす"), "残り")
+    for index, form in [(1, trial), (2, {**missing, "clues": []})]:
+        for key, value in form.items():
+            problem = answer(problem, f"ml.parts.{index}.{key}", value)
+    picked = [
+        advise(
+            problem, question_id=f"ml.parts.{index}.role",
+            open_writer=FirstLlm()
+        )["values"] for index in (0, 1)
+    ]
+    name = label_of(problem_of({}), "clues", missing["clues"][0])
+    last = advise(problem, question_id="ml.parts.2.clues", open_writer=FakeLlm(
+        ("記録がある", "ので、"), f"{name}」", "を選びましょう。"
+    ))
+
+    assert picked == [["predict"], ["effect"]]
+    assert last["text"].endswith(
+        VERDICT_HEAD + form_support(problem_of(missing))["text"]
+    )
 
 
 def test_formulas_can_be_recommended() -> None:
@@ -557,10 +646,10 @@ def test_review_shows_the_finding() -> None:
     assert advice["text"].startswith("見直したほうがよい点があります。")
 
 
-def test_review_before_the_end_is_not_final() -> None:
+def test_review_without_a_finding_is_not_final() -> None:
     """
-    直す点が無くても, 必須の問いが残っている間は, 後で見つかることがあると
-    伝えることを確かめる関数
+    直す点が無いときは, 後で見つかることがあるとも伝え, 合う雛形を使わない
+    答えのときは, 合う雛形があることを伝えるのを確かめる関数
 
     Parameters
     ----------
@@ -570,19 +659,17 @@ def test_review_before_the_end_is_not_final() -> None:
     ----------
     None
     """
-    texts = [
-        advise(problem, "これで合ってる？", f"{PART}.role", FakeLlm(
-            kind_name("review")
-        ))["text"] for problem in (
-            answer(problem_of(DEFECT), f"{PART}.role", "predict"),
-            example_problem("総菜を作る量")
-        )
-    ]
-    said = "残りの問いに答えると、直す点が見つかることもあります。"
+    texts = {
+        role: advise(
+            answer(problem_of(DEFECT), f"{PART}.role", role),
+            "これで合ってる？", f"{PART}.role", FakeLlm(kind_name("review"))
+        )["text"] for role in ("predict", "own")
+    }
+    support = form_support(problem_of(DEFECT))
 
-    assert all("見つかっていません。" in text for text in texts)
-    assert texts[0].endswith(said)
-    assert said not in texts[1]
+    assert texts["predict"].startswith("アプリの確認では、今の答えに直す点は")
+    assert texts["predict"].endswith("見つかることもあります。")
+    assert texts["own"] == f"見直したほうがよい点があります。{support['text']}"
 
 
 def test_unknown_facts_are_not_made_up() -> None:
@@ -654,6 +741,7 @@ def test_columns_come_from_the_data() -> None:
     single = example_problem("総菜を作る量")
     problem = add_part(single, "作る人数")
     columns = single["information"]["columns"]
+    named = answer(single, "information.columns", ["売上 (円)", "曜日"])
     llm = FakeLlm(("日ごとの売れ行きを知りたい", "ので、"), f"{columns[0]}」")
     first = advise(
         problem, question_id=f"{PART}.target.column", open_writer=llm
@@ -666,6 +754,14 @@ def test_columns_come_from_the_data() -> None:
         single, question_id="information.columns", open_writer=FakeLlm()
     )
 
+    # 列の名前の括弧も, 名前の一部として伝わることの確認
+    unit = advise(
+        named, question_id=f"{PART}.target.column", open_writer=FakeLlm(
+            ("売上を知りたい", "ので、"), "売上 (円)」"
+        )
+    )
+
+    assert "「売上 (円)」を選びましょう。" in unit["text"]
     assert first["values"] == [columns[0]]
     assert set(llm.offered[0]) <= {f"{column}」" for column in columns}
     for advice in (empty, listed):

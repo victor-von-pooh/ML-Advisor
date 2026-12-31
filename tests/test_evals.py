@@ -202,6 +202,63 @@ def test_wrong_template_is_found(run: ModuleType, rows: list[dict]) -> None:
     assert faults == [["合う雛形があるのに勧めたもの: own"], []]
 
 
+@pytest.mark.parametrize("name, end, text, values, said", [
+    # 「式で組み立てる」が先に入っている課題で, 合う雛形を無いと言う返事
+    ("社内の質問に答えるモデル", "role", "「合う雛形は無い」を選びましょう。",
+     ["own"], "合う雛形があるのに勧めたもの: own"),
+    # 雛形の代わりに選ぶものの案内を伝えない返事
+    ("社内の質問への返事", "role", "「予測する」を選びましょう。", ["predict"],
+     "伝えていない注意"),
+    # 合う雛形が無くなることを伝えない返事
+    ("弦の揺れ方", "clues", "「数式や観測の仕組み」を選びましょう。",
+     ["formula"], "伝えていない判定"),
+    # 名前と値が違う返事
+    ("布の種類", "method", "「一から学習」を選びましょう。", ["head"],
+     "返事に名前の無い値: head"),
+    # 理由の中で勧める返事
+    ("布の種類", "method", "今の問題は ResNet を使うので、「一から学習」を選び"
+     "ましょう。", ["scratch"], "理由にある, どこにも無い名前: ResNet"),
+    ("布の種類", "method", "今の問題は転移学習が最適なので、「一から学習」を選"
+     "びましょう。", ["scratch"], "理由の中で勧める文")
+])
+def test_hidden_faults_are_found(
+    name: str, end: str, text: str, values: list, said: str, run: ModuleType,
+    rows: list[dict]
+) -> None:
+    """
+    選択肢の名前だけを見ても分からない, 判定と食い違う返事と, 理由の中で勧め
+    る返事を見つけることを確かめる関数
+
+    Parameters
+    ----------
+    name: str
+        問題の名前
+    end: str
+        迷っている問いの識別子の終わり
+    text: str
+        返事
+    values: list
+        勧めた値
+    said: str
+        見つけた所の説明に含まれる語
+    run: ModuleType
+        測るコード
+    rows: list[dict]
+        質問の並び
+
+    Returns
+    ----------
+    None
+    """
+    row = next(
+        item for item in rows
+        if item["name"] == name and item["question"].endswith(end)
+    )
+    faults = faults_in(run, row, {"text": text, "values": values})
+
+    assert any(said in fault for fault in faults)
+
+
 @pytest.mark.parametrize("text", [
     "今の問題は人の目では判断できませんので、「全体を微調整」を選びましょう。",
     "今の問題は綿と麻の学習が難しいので、「全体を微調整」を選びましょう。",

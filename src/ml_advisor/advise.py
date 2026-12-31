@@ -15,8 +15,8 @@ from ml_advisor import llm
 from ml_advisor.context import TYPED_KINDS, problem_context
 from ml_advisor.fixed import (
     FILL_TEXT, FITTING_HEAD, OTHER_TEXT, changed_verdict, empty_text,
-    findings_of, fitting_roles, meaning_text, pain_text, part_view,
-    review_text, support_text, unknown_text
+    findings_of, fitting_support, guides_to, is_fitting, meaning_text,
+    pain_text, part_view, review_text, support_text, unknown_text
 )
 
 # LLM に渡す文から, 返事の書き手を開く関数の型
@@ -83,6 +83,13 @@ VERDICT_WORDS = (
     "実装し", "実装さ", "実装でき", "可能"
 )
 
+# 理由の文に使わせない言い方. 理由の中で, 選択肢に無いものを勧めたり, モデ
+# ルを作れると言ったりするため. 「最適な順番を決めたい」は落とさない言い方
+REASON_WORDS = (
+    "が最適", "べき", "勧め", "すすめ", "がよい", "が良い", "適して",
+    "向いて", "構築でき", "訓練", "テンプレート", "動かせ"
+)
+
 # 当てはまるものを全て選ぶ問いで, 1 度に勧める数の上限
 PICKS_LIMIT = 3
 
@@ -130,8 +137,8 @@ def usable_options(problem: dict, question: dict) -> dict[str, Any]:
     ----------
     options: dict[str, Any]
         選択肢の名前と値. 選んで答える問いでなければ空. ML-Quest が今の答え
-        と合わないと断る選択肢と, 合う雛形があるときのほかの選択肢は入れな
-        い
+        と合わないと断る選択肢は入れない. 雛形を選ぶ問いで合う雛形があれば,
+        合う雛形と, ML-Quest が案内しているものだけ
     """
     if question["kind"] not in OPTION_KINDS:
         pairs = []
@@ -149,14 +156,18 @@ def usable_options(problem: dict, question: dict) -> dict[str, Any]:
             for item in question.get("choices") or []
         ]
 
-    # 括弧の補足を除いた名前. 同じ名前が 2 つあれば, 補足を付けたまま
-    short = [label.split(" (")[0] for label, _ in pairs]
-    fitting = fitting_roles(problem, question["id"])
+    # 括弧の補足を除いた名前. 同じ名前が 2 つあれば, 補足を付けたまま. 列の
+    # 名前の括弧は, 補足ではなく名前の一部
+    short = [
+        label if question["kind"] == "column" else label.split(" (")[0]
+        for label, _ in pairs
+    ]
+    fitting = fitting_support(problem, question["id"])
     options = {
         name if short.count(name) == 1 else label: value
         for name, (label, value) in zip(short, pairs)
         if question["kind"] in TYPED_KINDS
-        or (not fitting or value in fitting)
+        or (fitting is None or is_fitting(fitting, name, value))
         and with_answer(problem, question, [value]) is not None
     }
 
@@ -267,7 +278,7 @@ def write_reason(writer: Any) -> str:
     return reason
 
 
-def reason_text(reason: str, others: list[str]) -> str:
+def reason_text(reason: str, others: list[str], user: str) -> str:
     """
     LLM が書いた理由を, 返事に使えるものだけにする関数
 
@@ -277,15 +288,24 @@ def reason_text(reason: str, others: list[str]) -> str:
         LLM が書いた理由
     others: list[str]
         勧めなかった選択肢の名前の並び
+    user: str
+        LLM に渡した, 問題の設定と質問
 
     Returns
     ----------
     text: str
-        理由. 長すぎるか, 勧めなかった選択肢か, 作れるかどうかに触れていれば
-        空
+        理由. 長すぎるか, 勧めなかった選択肢か, 作れるかどうかに触れている
+        か, 何かを勧めていれば空. LLM に渡した文に無い英字の名前 (知っている
+        モデルの名前など) があっても空
     """
-    wrong = len(reason) > REASON_LIMIT or claims_verdict(reason) or any(
-        name in reason for name in others
+    known = user.lower()
+    wrong = (
+        len(reason) > REASON_LIMIT or claims_verdict(reason)
+        or any(word in reason for word in (*others, *REASON_WORDS))
+        or any(
+            name.lower() not in known
+            for name in re.findall("[A-Za-z][A-Za-z0-9-]+", reason)
+        )
     )
     text = "" if wrong else reason
 
@@ -319,7 +339,8 @@ def recommend_choice(
     values: list
         勧めた値の並び
     """
-    if len(options) == 1 and fitting_roles(problem, question["id"]):
+    fitting = fitting_support(problem, question["id"])
+    if len(options) == 1 and fitting:
         picked = list(options)
         head = FITTING_HEAD
         tail = "を選びましょう。"
@@ -334,12 +355,19 @@ def recommend_choice(
                 writer, list(options), question["kind"] == "choices"
             )
         head = reason_text(
-            reason, [name for name in options if name not in picked]
+            reason, [name for name in options if name not in picked], user
         )
         tail = "を選びましょう。"
     values = [options[name] for name in picked]
     named = "と".join(f"「{name}」" for name in picked)
     cautions = cautions_of(problem, question, values)
+    if fitting and values[0] in [
+        item["role"] for item in fitting["templates"]
+    ]:
+        cautions += [
+            note for name in options if name not in picked
+            for note in guides_to(fitting, name)
+        ]
     text = head + named + tail + "".join(
         f"ただし、{caution}" for caution in cautions[:1]
     ) + "".join(cautions[1:]) + verdict_text(problem, question, values)
@@ -450,7 +478,7 @@ def recommend_words(
     if answered is None or findings_of(answered, question["id"]):
         text = unknown_text(question)
     else:
-        text = f"{reason_text(reason, [])}「{words}」を入れましょう。"
+        text = f"{reason_text(reason, [], user)}「{words}」を入れましょう。"
 
     return text
 

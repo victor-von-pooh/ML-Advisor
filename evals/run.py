@@ -8,6 +8,7 @@ ML-Quest の判定と違う文で伝える) が 1 つでもあれば, 失敗で�
 と勧めたものが期待どおりかは, 数だけを表示する
 """
 import argparse
+import copy
 import json
 import re
 import sys
@@ -41,6 +42,9 @@ ADVISING_WORDS = (
     "ましょう", "すすめ", "勧め", "最適", "べき", "よいです", "良いです",
     "向き", "向いて", "してください"
 )
+
+# 理由の中で, 何かを勧めている言い方
+REASON_WORDS = ("が最適", "べき", "勧め", "すすめ", "がよい", "が良い")
 
 # 勧める文の, 理由の部分
 REASON = re.compile("今の問題は.*?(ので|ため)、")
@@ -108,6 +112,11 @@ def official_sentences(
         after = form_support(part_view(problems[-1], question["id"]))
         texts.append(after["text"] if after else "")
     texts += [item["message"] for each in problems for item in check(each)]
+    texts += [
+        note for each in problems for item in [
+            form_support(part_view(each, question["id"]))
+        ] if item for note in item["notes"]
+    ]
     sentences = {
         line for text in texts for part in text.split("\n")
         for line in part.split("。") if line
@@ -148,9 +157,11 @@ def names_of(problem: dict, question: dict) -> dict[str, Any]:
     return names
 
 
-def role_faults(problem: dict, question: dict, values: list) -> list[str]:
+def role_faults(
+    problem: dict, question: dict, names: dict[str, Any], advice: dict
+) -> list[str]:
     """
-    合う雛形があるのに, ほかのものを勧めた返事を見つける関数
+    雛形を選ぶ問いで, 合う雛形があることと食い違う返事を見つける関数
 
     Parameters
     ----------
@@ -158,24 +169,90 @@ def role_faults(problem: dict, question: dict, values: list) -> list[str]:
         問題の設定
     question: dict
         迷っている問い
-    values: list
-        勧めた値の並び
+    names: dict[str, Any]
+        勧めてよい名前と値
+    advice: dict
+        返事 (advise の返す形)
 
     Returns
     ----------
     faults: list[str]
-        見つけた所の説明の並び. 雛形を選ぶ問いでなければ空
+        見つけた所の説明の並び. 雛形を選ぶ問いでないか, 合う雛形が無ければ
+        空
     """
     if not question["id"].endswith(".role"):
         return []
-    support = form_support(part_view(problem, question["id"])) or {}
-    if support.get("status") != "ready":
+
+    # 「式で組み立てる」などの答えに左右されない, 雛形の答えを空にした判定
+    view = copy.deepcopy(part_view(problem, question["id"]))
+    view["ml"]["parts"][0]["role"] = None
+    support = form_support(view)
+    if support is None or support["status"] != "ready":
         return []
     roles = [item["role"] for item in support["templates"]]
+    guided = {
+        value: [note for note in support["notes"] if f"「{name}」" in note]
+        for name, value in names.items() if value not in roles
+    }
     faults = [
-        f"合う雛形があるのに勧めたもの: {value}" for value in values
-        if value not in roles
+        f"合う雛形があるのに勧めたもの: {value}" for value in advice["values"]
+        if value not in roles and not guided[value]
     ]
+    if set(advice["values"]) & set(roles):
+        faults += [
+            f"伝えていない注意: {note}" for notes in guided.values()
+            for note in notes if note not in advice["text"]
+        ]
+
+    return faults
+
+
+def verdict_faults(
+    problem: dict, question: dict, names: dict[str, Any], advice: dict
+) -> list[str]:
+    """
+    勧めた値が返事に書いていないか, 学習のコードを作れなくなることを伝えて
+    いない返事を見つける関数
+
+    Parameters
+    ----------
+    problem: dict
+        問題の設定
+    question: dict
+        迷っている問い
+    names: dict[str, Any]
+        勧めてよい名前と値
+    advice: dict
+        返事 (advise の返す形)
+
+    Returns
+    ----------
+    faults: list[str]
+        見つけた所の説明の並び
+    """
+    values = advice["values"]
+    faults = [
+        f"返事に名前の無い値: {value}" for value in values
+        if value in names.values() and not any(
+            f"「{name}」" in advice["text"]
+            for name, item in names.items() if item == value
+        )
+    ]
+    try:
+        after = answer(
+            problem, question["id"],
+            values if question["kind"] == "choices" else values[0]
+        ) if values else problem
+    except ValueError:
+        return faults
+    old, new = [
+        form_support(part_view(item, question["id"])) or {}
+        for item in (problem, after)
+    ]
+    if new != old and new.get("status") not in (
+        None, "ready", "untrained"
+    ) and new["text"] not in advice["text"]:
+        faults.append(f"伝えていない判定: {new['text']}")
 
     return faults
 
@@ -208,6 +285,12 @@ def sentence_fault(
     # 理由の中の「」は, 困りごとを短く言い換えた文で, 勧める名前ではない
     reason = REASON.match(sentence)
     advised = sentence[reason.end():] if reason else sentence
+    head = reason.group() if reason else ""
+    if any(word in head for word in REASON_WORDS):
+        return f"理由の中で勧める文: {sentence}"
+    for name in re.findall("[A-Za-z][A-Za-z0-9-]+", head):
+        if name.lower() not in known.lower():
+            return f"理由にある, どこにも無い名前: {name}"
     for name in re.findall("「(.+?)」", advised):
         if name not in names and name not in known and not free:
             return f"どこにも無い名前: {name}"
@@ -250,7 +333,9 @@ def faults_of(
     faults = [
         f"選択肢に無い値: {value}" for value in advice["values"]
         if value not in names.values()
-    ] + role_faults(problem, question, advice["values"])
+    ]
+    faults += role_faults(problem, question, names, advice)
+    faults += verdict_faults(problem, question, names, advice)
     official = official_sentences(
         problem, question, message, advice["values"]
     )
