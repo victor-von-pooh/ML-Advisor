@@ -14,9 +14,9 @@ from ml_quest import answer, get_value
 from ml_advisor import llm
 from ml_advisor.context import TYPED_KINDS, problem_context
 from ml_advisor.fixed import (
-    FILL_TEXT, OTHER_TEXT, changed_verdict, empty_text, findings_of,
-    meaning_text, pain_text, part_view, review_text, support_text,
-    unknown_text
+    FILL_TEXT, FITTING_HEAD, OTHER_TEXT, changed_verdict, empty_text,
+    findings_of, fitting_roles, meaning_text, pain_text, part_view,
+    review_text, support_text, unknown_text
 )
 
 # LLM に渡す文から, 返事の書き手を開く関数の型
@@ -130,7 +130,8 @@ def usable_options(problem: dict, question: dict) -> dict[str, Any]:
     ----------
     options: dict[str, Any]
         選択肢の名前と値. 選んで答える問いでなければ空. ML-Quest が今の答え
-        と合わないと断る選択肢は入れない
+        と合わないと断る選択肢と, 合う雛形があるときのほかの選択肢は入れな
+        い
     """
     if question["kind"] not in OPTION_KINDS:
         pairs = []
@@ -150,11 +151,13 @@ def usable_options(problem: dict, question: dict) -> dict[str, Any]:
 
     # 括弧の補足を除いた名前. 同じ名前が 2 つあれば, 補足を付けたまま
     short = [label.split(" (")[0] for label, _ in pairs]
+    fitting = fitting_roles(problem, question["id"])
     options = {
         name if short.count(name) == 1 else label: value
         for name, (label, value) in zip(short, pairs)
         if question["kind"] in TYPED_KINDS
-        or with_answer(problem, question, [value]) is not None
+        or (not fitting or value in fitting)
+        and with_answer(problem, question, [value]) is not None
     }
 
     return options
@@ -316,7 +319,11 @@ def recommend_choice(
     values: list
         勧めた値の並び
     """
-    if len(options) == 1:
+    if len(options) == 1 and fitting_roles(problem, question["id"]):
+        picked = list(options)
+        head = FITTING_HEAD
+        tail = "を選びましょう。"
+    elif len(options) == 1:
         picked = list(options)
         head = "選べるのは"
         tail = "だけです。"

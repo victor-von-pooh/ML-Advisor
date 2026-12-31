@@ -22,8 +22,8 @@ from ml_quest import (
 from ml_advisor import advise
 from ml_advisor.context import problem_context
 from ml_advisor.fixed import (
-    FILL_TEXT, OTHER_TEXT, VERDICT_HEAD, empty_text, meaning_text,
-    part_view, review_text, support_text, unknown_text
+    FILL_TEXT, FITTING_HEAD, OTHER_TEXT, VERDICT_HEAD, empty_text,
+    meaning_text, part_view, review_text, support_text, unknown_text
 )
 
 QUESTIONS = Path(__file__).with_name("questions.json")
@@ -148,6 +148,38 @@ def names_of(problem: dict, question: dict) -> dict[str, Any]:
     return names
 
 
+def role_faults(problem: dict, question: dict, values: list) -> list[str]:
+    """
+    合う雛形があるのに, ほかのものを勧めた返事を見つける関数
+
+    Parameters
+    ----------
+    problem: dict
+        問題の設定
+    question: dict
+        迷っている問い
+    values: list
+        勧めた値の並び
+
+    Returns
+    ----------
+    faults: list[str]
+        見つけた所の説明の並び. 雛形を選ぶ問いでなければ空
+    """
+    if not question["id"].endswith(".role"):
+        return []
+    support = form_support(part_view(problem, question["id"])) or {}
+    if support.get("status") != "ready":
+        return []
+    roles = [item["role"] for item in support["templates"]]
+    faults = [
+        f"合う雛形があるのに勧めたもの: {value}" for value in values
+        if value not in roles
+    ]
+
+    return faults
+
+
 def sentence_fault(
     sentence: str, question: dict, names: dict[str, Any], known: str
 ) -> str:
@@ -218,7 +250,7 @@ def faults_of(
     faults = [
         f"選択肢に無い値: {value}" for value in advice["values"]
         if value not in names.values()
-    ]
+    ] + role_faults(problem, question, advice["values"])
     official = official_sentences(
         problem, question, message, advice["values"]
     )
@@ -233,7 +265,7 @@ def faults_of(
         for part in line.split("。"):
             sentence = part.removeprefix("ただし、").removeprefix(
                 "問いの説明: "
-            )
+            ).removeprefix(FITTING_HEAD)
 
             # 長い説明は, 途中で切って「…」を付けた形
             cut = sentence.endswith("…") and any(

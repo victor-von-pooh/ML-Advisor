@@ -14,7 +14,7 @@ from ml_advisor.advise import KINDS
 from ml_advisor.cli import main
 from ml_advisor.fixed import MEANING_HEAD, VERDICT_HEAD
 
-PART = "ml.parts.0"
+from forms import PART, find_form, problem_of
 
 # 写真から傷の種類を出す課題 (学習のコードを作れる)
 DEFECT = {
@@ -22,7 +22,7 @@ DEFECT = {
     "clues": ["labels"]
 }
 
-# 人の実演から動作を学ぶ課題 (合う雛形が無い)
+# 人の実演から動作を学ぶ課題 (学習のコードを作れる)
 ARM = {
     "keeps": ["behavior"], "materials": ["image", "text"],
     "shapes": ["motion"], "clues": ["human"]
@@ -162,30 +162,6 @@ def kind_name(kind: str) -> str:
     return KINDS[kind][0]
 
 
-def problem_of(form: dict) -> dict:
-    """
-    課題の形まで答えた問題を作る関数
-
-    Parameters
-    ----------
-    form: dict
-        残したいもの, 材料, 形, 手がかりの答え
-
-    Returns
-    ----------
-    problem: dict
-        問題の設定
-    """
-    problem = new_problem("製品の傷")
-    for key, value in [
-        ("issue.kind", "build"), ("issue.pain", "傷の写真は 600 枚だけ"),
-        ("ml.use", True), *((f"{PART}.{k}", v) for k, v in form.items())
-    ]:
-        problem = answer(problem, key, value)
-
-    return problem
-
-
 def test_choice_comes_from_quest() -> None:
     """
     選択肢のある問いでは, ML-Quest の選択肢だけを LLM に選ばせ, 理由を付けて
@@ -303,10 +279,38 @@ def test_many_choices_can_be_picked() -> None:
     assert "画像」" not in llm.offered[2]
 
 
+def label_of(problem: dict, name: str, value: str) -> str:
+    """
+    選択肢の名前を返す関数
+
+    Parameters
+    ----------
+    problem: dict
+        問題の設定
+    name: str
+        段の問いの名前
+    value: str
+        選択肢の値
+
+    Returns
+    ----------
+    label: str
+        括弧の補足を除いた名前
+    """
+    question = next(
+        item for item in questions(problem) if item["id"] == f"{PART}.{name}"
+    )
+
+    return next(
+        item["label"].split(" (")[0] for item in question["choices"]
+        if item["value"] == value
+    )
+
+
 def test_advice_without_a_template_says_so() -> None:
     """
-    勧める答えを入れると学習のコードを作れなくなるとき, ML-Quest の判定を付
-    けることを確かめる関数
+    勧める答えを入れると合う雛形が無くなるとき, ML-Quest の判定を付けること
+    を確かめる関数
 
     Parameters
     ----------
@@ -316,17 +320,15 @@ def test_advice_without_a_template_says_so() -> None:
     ----------
     None
     """
-    form = {**ARM, "clues": []}
-    problem = problem_of(form)
-    llm = FakeLlm(("人が操作した記録がある", "ので、"), "人の実演や好み」",
-                  "を選びましょう。")
+    form = find_form("missing")
+    problem = problem_of({**form, "clues": []})
+    name = label_of(problem, "clues", form["clues"][0])
+    llm = FakeLlm(("記録がある", "ので、"), f"{name}」", "を選びましょう。")
     advice = advise(problem, question_id=f"{PART}.clues", open_writer=llm)
-    support = form_support(problem_of(ARM))
+    support = form_support(problem_of(form))
 
-    assert support["status"] == "missing"
-    assert advice["text"].endswith(
-        f"を選びましょう。{VERDICT_HEAD}{support['text']}"
-    )
+    assert f"「{name}」を選びましょう。" in advice["text"]
+    assert advice["text"].endswith(VERDICT_HEAD + support["text"])
 
 
 def test_part_of_the_verdict_is_not_left_out() -> None:
@@ -342,25 +344,25 @@ def test_part_of_the_verdict_is_not_left_out() -> None:
     ----------
     None
     """
-    problem = problem_of({**DEFECT, "shapes": []})
+    form = find_form("some_stages", 2)
+    problem = problem_of({**form, "shapes": []})
+    first, second = [
+        label_of(problem, "shapes", value) for value in form["shapes"]
+    ]
     advice = advise(problem, question_id=f"{PART}.shapes", open_writer=FakeLlm(
-        ("傷の図面も要る", "ので、"), "クラス」", "と「",
-        "図面や CAD の操作列」", "を選びましょう。"
+        ("図面も要る", "ので、"), f"{first}」", "と「", f"{second}」",
+        "を選びましょう。"
     ))
-    support = form_support(
-        problem_of({**DEFECT, "shapes": ["class", "drawing"]})
-    )
+    support = form_support(problem_of(form))
 
-    assert support["status"] == "some_stages"
-    assert "「図面や CAD の操作列」に対応する雛形は、まだ" in advice["text"]
+    assert not all(stage["ready"] for stage in support["stages"])
     assert advice["text"].endswith(VERDICT_HEAD + support["text"])
     assert "ただし、課題を" not in advice["text"]
 
 
 def test_only_choice_needs_no_llm() -> None:
     """
-    選べるものが 1 つなら, LLM に聞かずに, 作れない理由と一緒に伝えることを
-    確かめる関数
+    選べるものが 1 つなら, LLM に聞かずに伝えることを確かめる関数
 
     Parameters
     ----------
@@ -370,14 +372,74 @@ def test_only_choice_needs_no_llm() -> None:
     ----------
     None
     """
+    problem = example_problem("総菜を作る量")
+    column = problem["information"]["columns"][0]
     llm = FakeLlm()
     advice = advise(
-        problem_of(ARM), question_id=f"{PART}.role", open_writer=llm
+        answer(problem, "information.columns", [column]),
+        question_id=f"{PART}.target.column", open_writer=llm
     )
 
-    assert advice["text"].startswith("選べるのは「合う雛形は無い」だけです。")
-    assert "まだありません" in advice["text"]
+    assert advice["text"].startswith(f"選べるのは「{column}」だけです。")
     assert llm.asked == []
+
+
+@pytest.mark.parametrize("form", [
+    DEFECT,
+    {"keeps": ["model"], "materials": ["table"], "shapes": ["score"],
+     "clues": ["weak"]}
+])
+def test_fitting_template_is_recommended(form: dict) -> None:
+    """
+    合う雛形があるときは, その雛形だけを候補にし, 「合う雛形は無い」を勧めな
+    いことを確かめる関数
+
+    Parameters
+    ----------
+    form: dict
+        課題の形
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of(form)
+    support = form_support(problem)
+    roles = [item["role"] for item in support["templates"]]
+    names = [label_of(problem, "role", role) for role in roles]
+    llm = FirstLlm()
+    advice = advise(problem, question_id=f"{PART}.role", open_writer=llm)
+
+    assert support["status"] == "ready"
+    assert advice["values"] == roles[:1]
+    assert advice["text"].endswith(f"「{names[0]}」を選びましょう。")
+    assert len(llm.asked) == (len(roles) > 1)
+
+
+def test_formulas_can_be_recommended() -> None:
+    """
+    合う雛形が無いときは, 式で組み立てることも勧められ, 学習のコードをどう作
+    るかを ML-Quest の文で伝えることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of(find_form("missing"))
+    name = label_of(problem, "role", "compose")
+    advice = advise(problem, question_id=f"{PART}.role", open_writer=FakeLlm(
+        ("式で書ける", "ので、"), f"{name}」"
+    ))
+    support = form_support(answer(problem, f"{PART}.role", "compose"))
+
+    assert advice["values"] == ["compose"]
+    assert advice["text"].endswith(
+        f"「{name}」を選びましょう。{VERDICT_HEAD}{support['text']}"
+    )
 
 
 @pytest.mark.parametrize("form", [DEFECT, ARM])
@@ -535,7 +597,7 @@ def test_pairs_are_not_recommended() -> None:
     """
     linked = add_part(example_problem("総菜を作る量"), "作る人数")
     received = add_part(problem_of(DEFECT), "腕の動き")
-    for key, value in ARM.items():
+    for key, value in {**ARM, "role": "own"}.items():
         received = answer(received, f"ml.parts.1.{key}", value)
     llm = FakeLlm()
 

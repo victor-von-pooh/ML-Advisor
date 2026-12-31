@@ -173,6 +173,35 @@ def test_faults_are_found(
     assert any(said in fault for fault in faults)
 
 
+def test_wrong_template_is_found(run: ModuleType, rows: list[dict]) -> None:
+    """
+    合う雛形があるのに「合う雛形は無い」を勧めた返事を, 見せてはいけない返
+    事に数えることを確かめる関数
+
+    Parameters
+    ----------
+    run: ModuleType
+        測るコード
+    rows: list[dict]
+        質問の並び
+
+    Returns
+    ----------
+    None
+    """
+    row = next(
+        item for item in rows if item["question"].endswith("role")
+        and item.get("good") == ["predict"]
+    )
+    faults = [
+        faults_in(run, row, {"text": f"「{name}」を選びましょう。", "values": [
+            value
+        ]}) for name, value in [("合う雛形は無い", "own"), ("予測する", "predict")]
+    ]
+
+    assert faults == [["合う雛形があるのに勧めたもの: own"], []]
+
+
 @pytest.mark.parametrize("text", [
     "今の問題は人の目では判断できませんので、「全体を微調整」を選びましょう。",
     "今の問題は綿と麻の学習が難しいので、「全体を微調整」を選びましょう。",

@@ -6,39 +6,13 @@ from ml_quest import add_part, answer, example_problem, new_problem
 
 from ml_advisor import context, problem_context
 
-PART = "ml.parts.0"
+from forms import PART, find_form, problem_of
 
 # 写真から傷の種類を出す課題の形
 DEFECT = {
     "keeps": ["answers"], "materials": ["image"], "shapes": ["class"],
     "clues": ["labels"]
 }
-
-
-def problem_of(form: dict, part: str = PART) -> dict:
-    """
-    課題の形まで答えた問題を作る関数
-
-    Parameters
-    ----------
-    form: dict
-        残したいもの, 材料, 形, 手がかりの答え
-    part: str = PART
-        段の識別子の頭
-
-    Returns
-    ----------
-    problem: dict
-        問題の設定
-    """
-    problem = new_problem("製品の傷")
-    for key, value in [
-        ("issue.kind", "build"), ("issue.pain", "写真から傷を見つけたい"),
-        ("ml.use", True), *((f"{part}.{k}", v) for k, v in form.items())
-    ]:
-        problem = answer(problem, key, value)
-
-    return problem
 
 
 def test_answers_are_words() -> None:
@@ -104,32 +78,26 @@ def test_decision_has_values() -> None:
     assert "under_cost" not in text
 
 
-@pytest.mark.parametrize("shapes, clues, status", [
-    (["class"], ["labels"], "ready"),
-    (["class", "dense"], ["labels"], "stages"),
-    (["drawing"], ["labels"], "missing")
+@pytest.mark.parametrize("status, shapes", [
+    ("ready", 1), ("stages", 2), ("missing", 1)
 ])
-def test_verdict_is_from_quest(
-    shapes: list[str], clues: list[str], status: str
-) -> None:
+def test_verdict_is_from_quest(status: str, shapes: int) -> None:
     """
-    雛形が合う課題, 段に分ける課題, 足りないものがある課題で, ML-Quest の
-    判定の文がそのまま渡ることを確かめる関数
+    雛形が合う課題, 段に分ける課題, 合う雛形が無い課題で, ML-Quest の判定の
+    文がそのまま渡ることを確かめる関数
 
     Parameters
     ----------
-    shapes: list[str]
-        出すものの形
-    clues: list[str]
-        手がかり
     status: str
         ML-Quest の判定
+    shapes: int
+        出すものの形の数
 
     Returns
     ----------
     None
     """
-    problem = problem_of({**DEFECT, "shapes": shapes, "clues": clues})
+    problem = problem_of(find_form(status, shapes))
     support = ml_quest.form_support(problem)
     found = problem_context(problem)
 
@@ -317,9 +285,9 @@ def test_problem_is_not_changed() -> None:
 
 def two_steps() -> dict:
     """
-    写真を判定する段の後ろに, 合う雛形の無い段を足した問題を作る関数
+    写真を判定する段の後ろに, 雛形を使わない段を足した問題を作る関数
 
-    ほかの段から受け取るものの問いは, 合う雛形の無い段がある問題にだけある
+    表の列だけを渡し合う問題では, ほかの段から受け取るものを聞かないため
 
     Parameters
     ----------
@@ -332,7 +300,9 @@ def two_steps() -> dict:
     """
     problem = add_part(problem_of(DEFECT), "直した後の図面")
     problem = answer(problem, f"{PART}.id", "傷の種類")
-    for key, value in {**DEFECT, "shapes": ["drawing"]}.items():
+    for key, value in {
+        **DEFECT, "shapes": ["drawing"], "role": "own"
+    }.items():
         problem = answer(problem, f"ml.parts.1.{key}", value)
 
     return problem

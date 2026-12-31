@@ -32,6 +32,9 @@ USED_LATER = (*DECIDING, "materials")
 # す」のような文もあり, 「ただし」でつなぐと意味が逆になるため
 VERDICT_HEAD = "学習のコードについては、次のとおりです。"
 
+# 雛形を選ぶ問いで, 合う雛形が 1 つだけのときに, 勧めるものの前に置く文
+FITTING_HEAD = "今の課題に合う雛形は 1 つだけなので、"
+
 # 言葉の意味の質問への返事の初めの文
 MEANING_HEAD = "問いの説明には、次のように書いてあります。"
 
@@ -275,6 +278,35 @@ def findings_of(problem: dict, question_id: str) -> list[str]:
     ]
 
     return messages
+
+
+def fitting_roles(problem: dict, question_id: str) -> list[str]:
+    """
+    雛形を選ぶ問いで, 課題に合うと ML-Quest が判定した雛形を集める関数
+
+    合う雛形がある課題でも「合う雛形は無い」が選択肢に並ぶので, 判定と逆の
+    ものを勧めないようにするため
+
+    Parameters
+    ----------
+    problem: dict
+        問題の設定
+    question_id: str
+        迷っている問いの識別子
+
+    Returns
+    ----------
+    roles: list[str]
+        雛形の値の並び. 雛形を選ぶ問いでないか, 合う雛形が無ければ空
+    """
+    support = form_support(
+        part_view(problem, question_id)
+    ) if question_id.endswith(".role") else None
+    roles = [
+        item["role"] for item in support["templates"]
+    ] if support and support["status"] == "ready" else []
+
+    return roles
 
 
 def changed_verdict(before: dict, after: dict, question_id: str) -> str:
