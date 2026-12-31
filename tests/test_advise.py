@@ -466,6 +466,33 @@ def test_language_model_can_use_formulas(keeps: str) -> None:
     assert formula.endswith(VERDICT_HEAD + support["text"])
 
 
+def test_template_chosen_first_still_fits() -> None:
+    """
+    残したいものを飛ばして雛形を先に選んだ問題でも, 「合う雛形は無い」を候補
+    にしないことを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    problem = problem_of({
+        "role": "act", "materials": ["image"], "shapes": ["motion"],
+        "clues": ["human"]
+    })
+    support = form_support(problem)
+    name = support["templates"][0]["role_name"]
+    llm = FakeLlm(("人の実演の記録がある", "ので、"), f"{name}」")
+    advice = advise(problem, question_id=f"{PART}.role", open_writer=llm)
+
+    assert support["status"] == "ready"
+    assert f"「{name}」を選びましょう。" in advice["text"]
+    assert all("合う雛形は無い」" not in options for options in llm.offered)
+
+
 def test_each_part_has_its_own_template() -> None:
     """
     段に分けた問題では, 迷っている段に合う雛形を勧め, その段の判定を伝える

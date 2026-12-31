@@ -312,14 +312,18 @@ def fitting_support(problem: dict, question_id: str) -> Optional[dict]:
         return None
 
     # 「式で組み立てる」などが入っていると, 雛形が合うかは判定に出ないので,
-    # 雛形の答えを空にしてからの判定
-    view = copy.deepcopy(part_view(problem, question_id))
-    for part in (view.get("ml") or {}).get("parts") or []:
+    # 先に雛形の答えを空にした判定. 残したいものを飛ばした問題では, 雛形の答
+    # えから残したいものが決まるので, 空にして出なければ元のままの判定
+    view = part_view(problem, question_id)
+    empty = copy.deepcopy(view)
+    for part in (empty.get("ml") or {}).get("parts") or []:
         part["role"] = None
-    support = form_support(view)
-    fits = support is not None and support["status"] == "ready"
+    supports = [form_support(item) for item in (empty, view)]
+    fitting = next((
+        item for item in supports if item and item["status"] == "ready"
+    ), None)
 
-    return support if fits else None
+    return fitting
 
 
 def guides_to(support: dict, name: str) -> list[str]:
@@ -388,7 +392,7 @@ def changed_verdict(before: dict, after: dict, question_id: str) -> str:
         ML-Quest の判定の文. 1 文目だけでは, 段に分ければ作れるものを, その
         まま作れると読み違えるので, 全文. 学習のコードを作れるときと, 勧める
         答えで判定が変わらないときは空. 雛形を選ぶ問いでは, 合う雛形を勧める
-        ときだけ空
+        ときと, 判定がまだ出ないときだけ空
     """
     old, new = [
         form_support(part_view(problem, question_id))

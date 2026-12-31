@@ -184,11 +184,17 @@ def role_faults(
         return []
 
     # 「式で組み立てる」などの答えに左右されない, 雛形の答えを空にした判定
-    view = copy.deepcopy(part_view(problem, question["id"]))
-    view["ml"]["parts"][0]["role"] = None
-    support = form_support(view)
-    if support is None or support["status"] != "ready":
+    # と, 雛形の答えから残したいものが決まる問題のための, 元のままの判定
+    view = part_view(problem, question["id"])
+    empty = copy.deepcopy(view)
+    empty["ml"]["parts"][0]["role"] = None
+    ready = [
+        item for item in (form_support(empty), form_support(view))
+        if item and item["status"] == "ready"
+    ]
+    if not ready:
         return []
+    support = ready[0]
     roles = [item["role"] for item in support["templates"]]
     guided = {
         value: [note for note in support["notes"] if f"「{name}」" in note]
@@ -196,7 +202,7 @@ def role_faults(
     }
     faults = [
         f"合う雛形があるのに勧めたもの: {value}" for value in advice["values"]
-        if value not in roles and not guided[value]
+        if value not in roles and not guided.get(value)
     ]
     if set(advice["values"]) & set(roles):
         faults += [
