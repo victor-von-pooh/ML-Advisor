@@ -165,15 +165,21 @@ def review_text(problem: dict, question: dict) -> str:
     Returns
     ----------
     text: str
-        ML-Quest の確認の文. 直す点が無ければ, 無いことを伝える文
+        ML-Quest の確認の文. 直す点が無ければ, 無いことを伝える文. 必須の
+        問いが残っていれば, 後で見つかることがあるとも伝える
     """
     found = findings_of(problem, question["id"])
+    waiting = any(
+        item["applies"] and item["required"] and not item["answered"]
+        for item in questions(problem)
+    )
     if found:
         text = f"見直したほうがよい点があります。{''.join(found)}"
     else:
-        text = (
-            "アプリの確認では、今の答えに直す点は見つかっていません。"
-        )
+        text = "アプリの確認では、今の答えに直す点は見つかっていません。"
+        text += (
+            "残りの問いに答えると、直す点が見つかることもあります。"
+        ) if waiting else ""
 
     return text
 

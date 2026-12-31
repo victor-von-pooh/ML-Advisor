@@ -557,6 +557,34 @@ def test_review_shows_the_finding() -> None:
     assert advice["text"].startswith("見直したほうがよい点があります。")
 
 
+def test_review_before_the_end_is_not_final() -> None:
+    """
+    直す点が無くても, 必須の問いが残っている間は, 後で見つかることがあると
+    伝えることを確かめる関数
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    ----------
+    None
+    """
+    texts = [
+        advise(problem, "これで合ってる？", f"{PART}.role", FakeLlm(
+            kind_name("review")
+        ))["text"] for problem in (
+            answer(problem_of(DEFECT), f"{PART}.role", "predict"),
+            example_problem("総菜を作る量")
+        )
+    ]
+    said = "残りの問いに答えると、直す点が見つかることもあります。"
+
+    assert all("見つかっていません。" in text for text in texts)
+    assert texts[0].endswith(said)
+    assert said not in texts[1]
+
+
 def test_unknown_facts_are_not_made_up() -> None:
     """
     使う人にしか分からない問いと, 課題が書かれていない問題では, 勧めずに何を
